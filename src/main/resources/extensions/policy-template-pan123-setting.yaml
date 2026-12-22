@@ -1,0 +1,123 @@
+apiVersion: v1alpha1
+kind: Setting
+metadata:
+  name: pan123-policy-template-setting
+spec:
+  forms:
+    - group: default
+      formSchema:
+        - $formkit: verificationForm
+          action: "/apis/pan123.litx.cn/v1alpha1/policies/pan123/validation"
+          label: 123 云盘配置验证
+          children:
+            - $formkit: secret
+              name: credentialSecret
+              label: 开放平台凭据
+              validation: required
+              help: 请选择或新建包含 clientId 与 clientSecret 的 Secret
+              requiredKeys:
+                - key: clientId
+                  help: 123 云盘开放平台 clientID
+                - key: clientSecret
+                  help: 123 云盘开放平台 clientSecret
+            - $formkit: number
+              name: rootFolderId
+              label: 根目录文件夹 ID
+              min: 1
+              validation: required
+              help: 必填且不能为 0。123 云盘根目录（ID 为 0）不支持启用直链空间，请新建或选择文件夹，右键「启用直链空间」后填写其文件夹 ID
+            - $formkit: select
+              name: directLinkMode
+              label: 直链生成方式
+              value: shortLink
+              options:
+                - label: 短链（用户 ID + 文件 ID）
+                  value: shortLink
+                - label: 长链（用户 ID + 文件路径）
+                  value: longLink
+              validation: required
+              help: 短链更简短且不暴露目录结构；长链由 123 云盘直链接口返回，包含空间与目录路径
+            - $formkit: text
+              name: location
+              label: 上传目录
+              placeholder: 如不填写，则默认上传到根目录
+              help: 支持 ${year}、${month}、${day}、${uuid-with-dash}、${random-alphanumeric:8} 等占位符
+            - $formkit: select
+              name: randomFilenameMode
+              id: randomFilenameMode
+              label: 上传时重命名文件方式
+              value: uuid
+              options:
+                - label: 保留原文件名
+                  value: none
+                - label: 自定义（请在下方输入自定义模板）
+                  value: custom
+                - label: 使用 UUID
+                  value: uuid
+                - label: 使用毫秒时间戳
+                  value: timestampMs
+                - label: 使用原文件名 + 随机字母
+                  value: withString
+                - label: 使用日期 + 随机字母
+                  value: dateWithString
+                - label: 使用日期时间 + 随机字母
+                  value: datetimeWithString
+                - label: 使用随机字母
+                  value: string
+              validation: required
+            - $formkit: number
+              name: randomStringLength
+              id: randomStringLength
+              label: 随机字母长度
+              value: 8
+              min: 4
+              max: 16
+              if: "$get(randomFilenameMode).value == 'dateWithString' || $get(randomFilenameMode).value == 'datetimeWithString' || $get(randomFilenameMode).value == 'withString' || $get(randomFilenameMode).value == 'string'"
+              help: 支持 4~16 位，默认为 8 位
+            - $formkit: text
+              name: customTemplate
+              id: customTemplate
+              label: 自定义文件名模板
+              value: "${origin-filename}"
+              if: "$get(randomFilenameMode).value == 'custom'"
+              help: 支持 ${origin-filename} 及上传目录可用的全部占位符
+            - $formkit: select
+              name: duplicateFilenameHandling
+              label: 重复文件名处理方式
+              value: randomAlphanumeric
+              options:
+                - label: 加随机字母数字后缀
+                  value: randomAlphanumeric
+                - label: 加随机字母后缀
+                  value: randomAlphabetic
+                - label: 覆盖同名文件
+                  value: overwrite
+                - label: 报错不上传
+                  value: exception
+              validation: required
+            - $formkit: select
+              name: spaceType
+              label: 空间类型
+              value: personal
+              options:
+                - label: 自用空间
+                  value: personal
+                - label: 商用空间
+                  value: commercial
+              validation: required
+            - $formkit: number
+              name: singleUploadThresholdMb
+              label: 单步上传阈值（MB）
+              value: 50
+              min: 1
+              max: 1024
+              help: 不超过该大小使用单步上传，超过则使用分片上传；单步上传上限为 1024MB
+              validation: required
+            - $formkit: number
+              name: maxFileSizeMb
+              label: 最大文件大小（MB）
+              value: 10240
+              min: 1
+              max: 10240
+              help: 超过该大小的文件将被拒绝上传；123 云盘分片上传上限为 10240MB（10GB）
+              validation: required

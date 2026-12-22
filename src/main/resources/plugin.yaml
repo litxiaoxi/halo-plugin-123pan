@@ -1,0 +1,21 @@
+apiVersion: plugin.halo.run/v1alpha1
+kind: Plugin
+metadata:
+  name: PluginPan123
+spec:
+  enabled: true
+  version: "1.0.0"
+  requires: ">=2.24.0"
+  author:
+    name: Litx
+    website: https://litx.cn
+  logo: logo.svg
+  settingName: pan123-settings
+  configMapName: pan123-configmap
+  homepage: https://litx.cn
+  repo: https://github.com/litxiaoxi/halo-plugin-123pan
+  issues: https://github.com/litxiaoxi/halo-plugin-123pan/issues
+  displayName: "123 云盘存储策略"
+  description: "提供 123 云盘存储策略，将附件上传至 123 云盘并通过直链访问"
+  license:
+    - name: "Apache-2.0"

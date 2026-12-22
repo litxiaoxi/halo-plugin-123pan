@@ -1,0 +1,13 @@
+apiVersion: v1alpha1
+kind: "Role"
+metadata:
+  name: role-template-pan123-policy-config-validation
+  labels:
+    halo.run/role-template: "true"
+    halo.run/hidden: "true"
+    rbac.authorization.halo.run/aggregate-to-role-template-manage-configmaps: "true"
+rules:
+  - apiGroups: ["pan123.litx.cn"]
+    resources: ["policies/validation"]
+    resourceNames: ["pan123"]
+    verbs: ["create"]

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="123 云盘">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b8cff"/>
+      <stop offset="1" stop-color="#1257d6"/>
+    </linearGradient>
+    <linearGradient id="cloud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e9f2ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <path fill="url(#cloud)"
+        d="M 152 376
+           C 108 376 80 344 80 304
+           C 80 268 104 240 138 232
+           C 150 168 204 120 264 120
+           C 322 120 372 162 386 220
+           C 418 226 440 258 440 296
+           C 440 342 408 376 362 376 Z"/>
+  <text x="258" y="306" text-anchor="middle"
+        font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif"
+        font-size="116" font-weight="800" letter-spacing="-3"
+        fill="#1459d8">123</text>
+</svg>

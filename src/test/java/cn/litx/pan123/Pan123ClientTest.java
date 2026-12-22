@@ -1,0 +1,225 @@
+package cn.litx.pan123;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class Pan123ClientTest {
+
+    @Test
+    void parsesSuccessResponse() {
+        var response = Pan123Client.parseBody(200, null,
+            "{\"code\":0,\"message\":\"ok\",\"data\":{\"url\":\"https://cdn/x\"},\"x-traceID\":\"trace-1\"}");
+        assertTrue(response.success());
+        assertEquals("https://cdn/x", response.data().path("url").asText());
+        assertEquals("trace-1", response.traceId());
+    }
+
+    @Test
+    void parsesBusinessErrorResponse() {
+        var response = Pan123Client.parseBody(200, null,
+            "{\"code\":401,\"message\":\"access_token无效\",\"data\":null}");
+        assertFalse(response.success());
+        assertTrue(response.tokenInvalid());
+        assertFalse(response.rateLimited());
+    }
+
+    @Test
+    void rateLimitResponseDetected() {
+        var response = Pan123Client.parseBody(200, null,
+            "{\"code\":429,\"message\":\"请求太频繁\",\"data\":null}");
+        assertTrue(response.rateLimited());
+    }
+
+    @Test
+    void emptyHttpErrorThrows() {
+        var exception = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(502, "trace-x", ""));
+        assertEquals(-1, exception.getCode());
+        assertEquals("trace-x", exception.getTraceId());
+    }
+
+    @Test
+    void http429WithEmptyBodyBecomesRateLimitedResponse() {
+        var response = Pan123Client.parseBody(429, "trace-429", "");
+        assertEquals(429, response.code());
+        assertTrue(response.rateLimited());
+        assertEquals("trace-429", response.traceId());
+
+        var json = Pan123Client.parseBody(429, null,
+            "{\"message\":\"too many requests\",\"x-traceID\":\"t-429\"}");
+        assertEquals(429, json.code());
+        assertTrue(json.rateLimited());
+        assertEquals("t-429", json.traceId());
+    }
+
+    @Test
+    void http3xxIsNotTreatedAsSuccess() {
+        var empty = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(302, "t", ""));
+        assertTrue(empty.getMessage().contains("HTTP 302"), empty.getMessage());
+
+        var response = Pan123Client.parseBody(302, "t", "{\"message\":\"moved\"}");
+        assertFalse(response.success());
+        assertEquals(-1, response.code());
+    }
+
+    @Test
+    void http401WithEmptyBodyBecomesTokenInvalidResponse() {
+        var response = Pan123Client.parseBody(401, "trace-401", "");
+        assertEquals(401, response.code());
+        assertTrue(response.tokenInvalid());
+    }
+
+    @Test
+    void http401WithHtmlBodyBecomesTokenInvalidResponse() {
+        var response = Pan123Client.parseBody(401, "trace-401",
+            "<html><body>Unauthorized</body></html>");
+        assertEquals(401, response.code());
+        assertTrue(response.tokenInvalid());
+    }
+
+    @Test
+    void http401WithJsonBodyKeepsMessageAndTrace() {
+        var response = Pan123Client.parseBody(401, null,
+            "{\"code\":40140116,\"message\":\"token expired\",\"x-traceID\":\"t-1\"}");
+        assertEquals(401, response.code());
+        assertTrue(response.tokenInvalid());
+        assertEquals("token expired", response.message());
+        assertEquals("t-1", response.traceId());
+    }
+
+    @Test
+    void uploadedHostSuffixWildcardIsNotAllowed() {
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("https://evil.123pan.com"));
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("https://evil.123242.com"));
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("https://openapi-upload-dev.123242.com"));
+    }
+
+    @Test
+    void allowsOnlyHttpsAllowedUploadHosts() {
+        assertEquals("https://openapi-upload.123242.com",
+            Pan123Client.requireAllowedUploadBase("https://openapi-upload.123242.com"));
+        assertEquals("https://openapi-upload.123242.com",
+            Pan123Client.requireAllowedUploadBase("https://openapi-upload.123242.com/"));
+
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("http://openapi-upload.123242.com"));
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("https://evil.example.com"));
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("https://user@openapi-upload.123242.com"));
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("https://openapi-upload.123242.com:8443"));
+    }
+
+    @Test
+    void picksFirstAllowedUploadBase() {
+        var picked = Pan123Client.pickAllowedUploadBase(List.of(
+            "http://openapi-upload.123242.com",
+            "https://evil.example.com",
+            "https://openapi-upload.123242.com"
+        ));
+        assertTrue(picked.isPresent());
+        assertEquals("https://openapi-upload.123242.com", picked.get());
+        assertTrue(Pan123Client.pickAllowedUploadBase(List.of()).isEmpty());
+    }
+
+    @Test
+    void parsesExpiredAt() {
+        var parsed = Pan123Client.parseExpiredAt("2027-03-20T17:03:29+08:00");
+        var expected = OffsetDateTime.parse("2027-03-20T17:03:29+08:00").toInstant();
+        assertEquals(expected, parsed);
+
+        var fallback = Pan123Client.parseExpiredAt("not-a-date");
+        assertNotNull(fallback);
+        assertTrue(fallback.isAfter(Instant.now()));
+    }
+
+    @Test
+    void parsesResponsesWithoutDataAndWithDefaultCode() {
+        var emptyBody = Pan123Client.parseBody(200, "trace-h", "");
+        assertTrue(emptyBody.success());
+        assertEquals("ok", emptyBody.message());
+        assertEquals("trace-h", emptyBody.traceId());
+
+        var noData = Pan123Client.parseBody(200, "trace-h", "{\"message\":\"done\"}");
+        assertTrue(noData.success());
+        assertEquals(null, noData.data());
+
+        var nullData = Pan123Client.parseBody(200, null,
+            "{\"code\":0,\"message\":\"ok\",\"data\":null}");
+        assertEquals(null, nullData.data());
+    }
+
+    @Test
+    void httpErrorWithSuccessCodeIsTreatedAsFailure() {
+        var response = Pan123Client.parseBody(500, null,
+            "{\"code\":0,\"message\":\"unexpected\"}");
+        assertFalse(response.success());
+        assertEquals(-1, response.code());
+    }
+
+    @Test
+    void nonObjectJsonIsRejected() {
+        var onSuccess = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(200, null, "[]"));
+        assertTrue(onSuccess.getMessage().contains("非 JSON 对象"), onSuccess.getMessage());
+
+        var onError = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(500, "t", "upstream error"));
+        assertTrue(onError.getMessage().contains("HTTP 500"), onError.getMessage());
+        assertEquals("t", onError.getTraceId());
+    }
+
+    @Test
+    void invalidJsonBodyIsRejected() {
+        var error = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(200, null, "{broken"));
+        assertTrue(error.getMessage().contains("无法解析"), error.getMessage());
+    }
+
+    @Test
+    void parseExpiredAtNullFallsBackToFutureTime() {
+        var fallback = Pan123Client.parseExpiredAt(null);
+        assertNotNull(fallback);
+        assertTrue(fallback.isAfter(Instant.now()));
+        assertTrue(fallback.isBefore(Instant.now().plusSeconds(3700)));
+    }
+
+    @Test
+    void networkErrorsAreMapped() {
+        var timeout = Pan123Client.mapNetworkError(new java.util.concurrent.TimeoutException("t"));
+        assertTrue(timeout instanceof IllegalStateException);
+        assertTrue(timeout.getMessage().contains("超时"));
+
+        var same = new IllegalStateException("x");
+        assertEquals(same, Pan123Client.mapNetworkError(same));
+    }
+
+    @Test
+    void blankUploadBaseIsRejected() {
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("  "));
+        assertThrows(IllegalArgumentException.class,
+            () -> Pan123Client.requireAllowedUploadBase("not a uri"));
+    }
+
+    @Test
+    void pickAllowedUploadBaseHandlesNull() {
+        assertTrue(Pan123Client.pickAllowedUploadBase(null).isEmpty());
+        assertEquals("https://open-api.123pan.com",
+            Pan123Client.pickAllowedUploadBase(List.of(
+                "https://OPEN-API.123PAN.COM:443")).orElseThrow());
+    }
+}

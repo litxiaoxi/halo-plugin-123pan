@@ -1,0 +1,14 @@
+.gradle/
+build/
+workplace/
+out/
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+*.log
+.DS_Store
+.env
+.env.*
+*.local

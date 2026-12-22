@@ -1,0 +1,7 @@
+apiVersion: storage.halo.run/v1alpha1
+kind: PolicyTemplate
+metadata:
+  name: pan123
+spec:
+  displayName: 123 云盘
+  settingName: pan123-policy-template-setting
