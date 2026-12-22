@@ -16,6 +16,6 @@ spec:
   repo: https://github.com/litxiaoxi/halo-plugin-123pan
   issues: https://github.com/litxiaoxi/halo-plugin-123pan/issues
   displayName: "123 云盘存储策略"
-  description: "提供 123 云盘存储策略，将附件上传至 123 云盘并通过直链访问"
+  description: "提供 123 云盘存储策略，将附件上传至 123 云盘并通过直链访问（需自备 123 云盘账号及直链/开发者权益，非官方插件）"
   license:
     - name: "Apache-2.0"
