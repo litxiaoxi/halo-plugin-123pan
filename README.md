@@ -2,7 +2,7 @@
 
 为 [Halo](https://halo.run) 2.x 提供「123 云盘」附件存储策略：将 Halo 附件上传到 123 云盘，并通过 123 云盘**直链**作为附件的永久链接。
 
-- 作者：Litx（https://litx.cn）
+- 作者：Litx（[https://litx.cn](https://litx.cn)）
 - 仓库：https://github.com/litxiaoxi/halo-plugin-123pan
 - 许可证：Apache-2.0
 - 最低 Halo 版本：2.24.0
