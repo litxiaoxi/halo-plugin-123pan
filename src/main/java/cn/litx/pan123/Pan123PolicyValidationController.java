@@ -84,7 +84,12 @@ public class Pan123PolicyValidationController {
                                 properties.getDirectLinkMode())
                             .onErrorResume(error -> service.trash(credential,
                                     List.of(result.fileId()))
-                                .onErrorResume(ignored -> Mono.empty())
+                                .onErrorResume(trashError -> {
+                                    log.warn("Failed to clean validation file {} after direct "
+                                            + "link failure: {}", result.fileId(),
+                                        Pan123AttachmentHandler.describeError(trashError));
+                                    return Mono.empty();
+                                })
                                 .then(Mono.error(error)))
                             .then(service.trash(credential, List.of(result.fileId()))
                                 .onErrorResume(error -> {

@@ -92,4 +92,17 @@ class Pan123AttachmentHandlerTest {
         assertEquals("photo.png", result);
         verifyNoInteractions(service);
     }
+
+    @Test
+    void describeErrorIncludesApiCodeTraceAndFallbackName() {
+        assertEquals("code=429, traceId=trace-1, message=too many",
+            Pan123AttachmentHandler.describeError(
+                new Pan123ApiException(429, "too many", "trace-1")));
+        assertEquals("code=500, message=123 云盘接口调用失败",
+            Pan123AttachmentHandler.describeError(new Pan123ApiException(500, null, null)));
+        assertEquals("IllegalStateException: boom",
+            Pan123AttachmentHandler.describeError(new IllegalStateException("boom")));
+        assertEquals("IllegalStateException",
+            Pan123AttachmentHandler.describeError(new IllegalStateException()));
+    }
 }
