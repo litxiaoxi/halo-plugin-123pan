@@ -111,13 +111,11 @@ spec:
               value: 50
               min: 1
               max: 1024
-              help: 不超过该大小使用单步上传，超过则使用分片上传；单步上传上限为 1024MB
-              validation: required
+              help: 不超过该大小使用单步上传，超过则使用分片上传；单步上传上限为 1024MB；如不填写，则默认为 50MB
             - $formkit: number
               name: maxFileSizeMb
               label: 最大文件大小（MB）
               value: 10240
               min: 1
               max: 10240
-              help: 超过该大小的文件将被拒绝上传；123 云盘分片上传上限为 10240MB（10GB）
-              validation: required
+              help: 超过该大小的文件将被拒绝上传；123 云盘分片上传上限为 10240MB（10GB）；如不填写，则默认为 10240MB

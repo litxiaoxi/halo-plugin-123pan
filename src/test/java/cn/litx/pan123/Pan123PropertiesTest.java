@@ -132,6 +132,18 @@ class Pan123PropertiesTest {
     }
 
     @Test
+    void acceptsEmptyStringsAsDefaults() {
+        var properties = Pan123Properties.fromConfigMap(configMap("""
+            {
+              "singleUploadThresholdMb": "",
+              "maxFileSizeMb": ""
+            }
+            """));
+        assertEquals(50L * 1024 * 1024, properties.singleUploadThresholdBytes());
+        assertEquals(10240L * 1024 * 1024, properties.maxFileSizeBytes());
+    }
+
+    @Test
     void locationSlashesAndWhitespaceAreTrimmed() {
         var properties = Pan123Properties.fromConfigMap(configMap("""
             {"location": "  ///halo/${year}/${month}//  "}
