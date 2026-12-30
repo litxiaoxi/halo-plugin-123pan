@@ -11,6 +11,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -112,6 +113,8 @@ class Pan123AttachmentHandlerFlowTest {
         when(resolver.resolve(any())).thenReturn(Mono.just(CREDENTIAL));
         // 直链失败回收逻辑已下沉到 Pan123Service，这里调用真实实现并复用 getDirectLinkUrl / trash 桩
         when(service.getDirectLinkUrlOrTrash(any(), anyLong(), any())).thenCallRealMethod();
+        when(service.findExistingUploadFileIds(any(), anyLong(), anyString(), anyBoolean(), any()))
+            .thenReturn(Mono.just(List.of()));
     }
 
     private void stubCreateReuseMiss() {
@@ -322,7 +325,7 @@ class Pan123AttachmentHandlerFlowTest {
         assertEquals("906", attachment.getMetadata().getAnnotations()
             .get(Pan123AttachmentHandler.ANNO_FILE_ID));
         verify(service, never()).recoverUploadedFileId(any(), anyLong(), anyString(),
-            anyBoolean(), any(), anyString(), anyLong());
+            anyBoolean(), any(), anyString(), anyLong(), anySet());
     }
 
     @Test
@@ -338,7 +341,7 @@ class Pan123AttachmentHandlerFlowTest {
             .thenReturn(Mono.error(new Pan123ApiException(-1,
                 "123 云盘接口返回 HTTP 504 空响应", null, true)));
         when(service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false, null,
-            "5d41402abc4b2a76b9719d911017c592", 5L))
+            "5d41402abc4b2a76b9719d911017c592", 5L, java.util.Set.of()))
             .thenReturn(Mono.just(907L));
         when(service.getDirectLinkUrl(CREDENTIAL, 907L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
@@ -356,7 +359,7 @@ class Pan123AttachmentHandlerFlowTest {
     }
 
     @Test
-    void createUploadReuseWithoutFileIdFallsBackToSingleUploadForSmallFile() {
+    void createUploadReuseWithoutFileIdRecoversInsteadOfFallback() {
         stubCredential();
         var content = "hello".getBytes(StandardCharsets.UTF_8);
         var config = """
@@ -367,11 +370,9 @@ class Pan123AttachmentHandlerFlowTest {
             "5d41402abc4b2a76b9719d911017c592", 5L))
             .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 0L, "", 0L,
                 List.of())));
-        when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(UPLOAD_BASE));
-        when(service.singleUpload(eq(CREDENTIAL), eq(UPLOAD_BASE), eq(10L), eq("photo.png"),
-            eq(false), eq(2L), isNull(), any(), eq("photo.png"),
-            eq("5d41402abc4b2a76b9719d911017c592"), eq(5L)))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(904L, true)));
+        when(service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L, java.util.Set.of()))
+            .thenReturn(Mono.just(904L));
         when(service.getDirectLinkUrl(CREDENTIAL, 904L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
 
@@ -380,6 +381,115 @@ class Pan123AttachmentHandlerFlowTest {
         assertNotNull(attachment);
         assertEquals("904", attachment.getMetadata().getAnnotations()
             .get(Pan123AttachmentHandler.ANNO_FILE_ID));
+        // 秒传响应缺少 fileID 时服务端可能已创建文件，不能回退单步上传重复上传
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void createUploadReuseWithoutFileIdFailsWhenRecoveryFindsNothing() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 0L, "", 0L,
+                List.of())));
+        when(service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L, java.util.Set.of()))
+            .thenReturn(Mono.empty());
+
+        var error = assertThrows(ServerErrorException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+        assertTrue(error.getReason().contains("缺少 fileID"), error.getReason());
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void createUploadNonReuseWithFileIdStillUploadsSlices() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(false, 777L, "pre-1",
+                16_777_216L, List.of(UPLOAD_BASE))));
+        when(service.uploadSlice(eq(CREDENTIAL), eq(UPLOAD_BASE), eq("pre-1"), eq(1),
+            any(byte[].class))).thenReturn(Mono.empty());
+        when(service.completeUpload(CREDENTIAL, "pre-1"))
+            .thenReturn(Mono.just(new Pan123Service.CompleteUploadResult(true, 555L)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 555L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+
+        var attachment = handler.upload(uploadContext("photo.png", content, config)).block();
+
+        assertNotNull(attachment);
+        assertEquals("555", attachment.getMetadata().getAnnotations()
+            .get(Pan123AttachmentHandler.ANNO_FILE_ID));
+        verify(service).uploadSlice(eq(CREDENTIAL), eq(UPLOAD_BASE), eq("pre-1"), eq(1),
+            any(byte[].class));
+        verify(service).completeUpload(CREDENTIAL, "pre-1");
+    }
+
+    @Test
+    void createUploadUnknownOutcomeExcludesPreExistingFilesFromRecovery() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.findExistingUploadFileIds(CREDENTIAL, 10L, "photo.png", false, null))
+            .thenReturn(Mono.just(List.of(123L)));
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.error(new IllegalStateException("123 云盘接口请求超时")));
+        when(service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L, java.util.Set.of(123L)))
+            .thenReturn(Mono.just(905L));
+        when(service.getDirectLinkUrl(CREDENTIAL, 905L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+
+        var attachment = handler.upload(uploadContext("photo.png", content, config)).block();
+
+        assertNotNull(attachment);
+        assertEquals("905", attachment.getMetadata().getAnnotations()
+            .get(Pan123AttachmentHandler.ANNO_FILE_ID));
+        verify(service).recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L, java.util.Set.of(123L));
+    }
+
+    @Test
+    void createUploadUnknownOutcomeWithoutSnapshotFailsInsteadOfRecoveringOrDuplicating() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.findExistingUploadFileIds(CREDENTIAL, 10L, "photo.png", false, null))
+            .thenReturn(Mono.error(new IllegalStateException("list failed")));
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.error(new IllegalStateException("123 云盘接口请求超时")));
+
+        assertThrows(ServerErrorException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+
+        verify(service, never()).recoverUploadedFileId(any(), anyLong(), anyString(),
+            anyBoolean(), any(), anyString(), anyLong(), anySet());
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong());
     }
 
     @Test
@@ -394,7 +504,7 @@ class Pan123AttachmentHandlerFlowTest {
             "5d41402abc4b2a76b9719d911017c592", 5L))
             .thenReturn(Mono.error(new IllegalStateException("123 云盘接口请求超时")));
         when(service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false, null,
-            "5d41402abc4b2a76b9719d911017c592", 5L))
+            "5d41402abc4b2a76b9719d911017c592", 5L, java.util.Set.of()))
             .thenReturn(Mono.just(905L));
         when(service.getDirectLinkUrl(CREDENTIAL, 905L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
@@ -422,7 +532,7 @@ class Pan123AttachmentHandlerFlowTest {
             "5d41402abc4b2a76b9719d911017c592", 5L))
             .thenReturn(Mono.error(new IllegalStateException("123 云盘接口请求超时")));
         when(service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false, null,
-            "5d41402abc4b2a76b9719d911017c592", 5L))
+            "5d41402abc4b2a76b9719d911017c592", 5L, java.util.Set.of()))
             .thenReturn(Mono.empty());
 
         assertThrows(ServerErrorException.class,
@@ -826,10 +936,14 @@ class Pan123AttachmentHandlerFlowTest {
             isNull(), anyString(), eq((long) content.length)))
             .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 0L, "", 0L,
                 List.of())));
+        when(service.recoverUploadedFileId(eq(CREDENTIAL), eq(10L), eq("big.bin"), eq(false),
+            isNull(), anyString(), eq((long) content.length), anySet())).thenReturn(Mono.empty());
 
         var error = assertThrows(ServerErrorException.class,
             () -> handler.upload(uploadContext("big.bin", content, config)).block());
         assertTrue(error.getReason().contains("缺少 fileID"), error.getReason());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong());
     }
 
     @Test

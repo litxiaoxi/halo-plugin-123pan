@@ -252,6 +252,55 @@ class Pan123ClientTest {
     }
 
     @Test
+    void gatewayJsonAndTimeoutStatusesMarkOutcomeUnknown() {
+        var json504 = Pan123Client.parseBody(504, null,
+            "{\"message\":\"upstream timeout\"}");
+        assertFalse(json504.success());
+        assertTrue(json504.outcomeUnknown());
+
+        var json408 = Pan123Client.parseBody(408, null, "{\"message\":\"timeout\"}");
+        assertTrue(json408.outcomeUnknown());
+
+        var json503 = Pan123Client.parseBody(503, null, "{\"code\":0,\"message\":\"busy\"}");
+        assertFalse(json503.success());
+        assertTrue(json503.outcomeUnknown());
+
+        var json400 = Pan123Client.parseBody(400, null, "{\"code\":1001,\"message\":\"bad\"}");
+        assertFalse(json400.outcomeUnknown());
+    }
+
+    @Test
+    void malformedSuccessResponsesMarkOutcomeUnknown() {
+        var invalidJson = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(200, null, "{broken"));
+        assertTrue(invalidJson.isOutcomeUnknown());
+
+        var nonObject = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(200, null, "[]"));
+        assertTrue(nonObject.isOutcomeUnknown());
+    }
+
+    @Test
+    void onlyTlsHandshakeFailuresCountAsRequestNotSent() {
+        var handshake = new org.springframework.web.reactive.function.client.WebClientRequestException(
+            new javax.net.ssl.SSLHandshakeException("handshake failed"),
+            org.springframework.http.HttpMethod.POST,
+            java.net.URI.create("https://open-api.123pan.com/upload/v2/file/create"),
+            new org.springframework.http.HttpHeaders());
+        assertTrue(Pan123Client.mapNetworkError(handshake)
+            instanceof Pan123RequestNotSentException);
+
+        var tlsReset = new org.springframework.web.reactive.function.client.WebClientRequestException(
+            new javax.net.ssl.SSLException("connection reset"),
+            org.springframework.http.HttpMethod.POST,
+            java.net.URI.create("https://open-api.123pan.com/upload/v2/file/create"),
+            new org.springframework.http.HttpHeaders());
+        var mappedTlsReset = Pan123Client.mapNetworkError(tlsReset);
+        assertTrue(mappedTlsReset instanceof IllegalStateException);
+        assertFalse(mappedTlsReset instanceof Pan123RequestNotSentException);
+    }
+
+    @Test
     void blankUploadBaseIsRejected() {
         assertThrows(IllegalArgumentException.class,
             () -> Pan123Client.requireAllowedUploadBase("  "));

@@ -50,6 +50,8 @@ class Pan123PolicyValidationControllerTest {
         when(resolver.resolve("sec")).thenReturn(Mono.just(CREDENTIAL));
         when(service.listFiles(CREDENTIAL, 10L, 1, null, null, null))
             .thenReturn(Mono.just(new Pan123Service.FileListResult(-1L, List.of())));
+        when(service.findExistingUploadFileIds(any(), anyLong(), anyString(), anyBoolean(), any()))
+            .thenReturn(Mono.just(List.of()));
         when(service.getDirectLinkUrlOrTrash(any(), anyLong(), any())).thenCallRealMethod();
     }
 
@@ -304,6 +306,8 @@ class Pan123PolicyValidationControllerTest {
         when(resolver.resolve("sec")).thenReturn(Mono.just(CREDENTIAL));
         when(service.listFiles(CREDENTIAL, 10L, 1, null, null, 3))
             .thenReturn(Mono.just(new Pan123Service.FileListResult(-1L, List.of())));
+        when(service.findExistingUploadFileIds(any(), anyLong(), anyString(), anyBoolean(), any()))
+            .thenReturn(Mono.just(List.of()));
         when(service.getDirectLinkUrlOrTrash(any(), anyLong(), any())).thenCallRealMethod();
         stubCreatedUpload(321L, 3);
         when(service.getDirectLinkUrl(CREDENTIAL, 321L,

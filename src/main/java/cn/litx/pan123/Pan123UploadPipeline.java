@@ -5,6 +5,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.StringUtils;
@@ -15,8 +17,9 @@ import reactor.util.retry.Retry;
 
 /**
  * 真实附件上传与策略校验共用的上传流水线：
- * 先创建上传任务探测秒传，未命中沿用该任务上传分片并完成；创建任务被拒绝或请求未发出时，
- * 小文件回退单步上传；请求结果未知（超时、响应丢失、网关 5xx）时先按文件列表恢复，
+ * 先记录目标目录已有同名文件，再创建上传任务探测秒传，未命中沿用该任务上传分片并完成；
+ * 创建任务被拒绝或请求未发出时，小文件回退单步上传；请求结果未知（超时、响应丢失、
+ * 网关 5xx、响应损坏）时先按文件列表恢复，恢复时排除上传前已存在的同名文件，
  * 不能确定是否已创建文件时不重复上传。
  */
 final class Pan123UploadPipeline {
@@ -57,35 +60,67 @@ final class Pan123UploadPipeline {
 
     static Mono<Long> upload(Pan123Service service, Pan123Credential credential, Target target,
                              Content content, String md5, long size, boolean smallFile) {
-        return createUploadOrEmpty(service, credential, target, md5, size, smallFile)
-            .flatMap(created -> completeCreatedUpload(service, credential, content, created,
-                smallFile, size))
-            .switchIfEmpty(Mono.defer(() -> uploadSingle(service, credential, content, target,
-                md5, size)));
+        return snapshotExistingFiles(service, credential, target)
+            .flatMap(existing -> createUploadOrEmpty(service, credential, target, md5, size,
+                    smallFile, existing)
+                .flatMap(created -> completeCreatedUpload(service, credential, content, created,
+                    smallFile, size, target, md5, existing))
+                .switchIfEmpty(Mono.defer(() -> {
+                    // 单步上传回退只允许小文件，在此统一兜底，避免任何上游分支遗漏 smallFile 判断
+                    if (!smallFile) {
+                        return Mono.error(new IllegalStateException(
+                            "123 云盘上传任务响应缺少必要信息"));
+                    }
+                    return uploadSingle(service, credential, content, target, md5, size);
+                })));
+    }
+
+    /**
+     * 上传前记录目标目录中已存在的同名文件 ID（返回空 Optional 表示查询失败）。
+     * 结果未知时按文件列表恢复会排除这些 ID，避免把上传前已存在的文件误认为本次上传结果。
+     */
+    private static Mono<Optional<Set<Long>>> snapshotExistingFiles(Pan123Service service,
+                                                                   Pan123Credential credential,
+                                                                   Target target) {
+        return service.findExistingUploadFileIds(credential, target.rootFolderId(),
+                target.apiFilename(), target.containDir(), target.spaceType())
+            .map(ids -> Optional.of(Set.copyOf(ids)))
+            .onErrorResume(error -> {
+                log.warn("查询目标目录已有文件失败，创建结果未知时将无法安全恢复: {}",
+                    Pan123Service.describeError(error));
+                return Mono.just(Optional.empty());
+            })
+            .defaultIfEmpty(Optional.empty());
     }
 
     /**
      * 创建上传任务；返回空表示小文件可安全回退单步上传。
      *
-     * <p>请求结果未知（超时、连接中断、网关 5xx 空响应/非 JSON 响应）意味着远端可能已创建
-     * 文件或秒传命中，不能直接重传，先按目标目录 + 文件名 + 大小 + etag 从文件列表恢复；
-     * 恢复不到才报错。只有 123 云盘明确返回业务错误或请求确定未发出时，小文件才回退单步上传。
+     * <p>请求结果未知（超时、连接中断、网关 4xx/5xx 空响应、5xx/408 JSON 响应、2xx 响应体损坏）
+     * 意味着远端可能已创建文件或秒传命中，不能直接重传，先按目标目录 + 文件名 + 大小 + etag
+     * 从文件列表恢复（排除上传前已存在的同名文件）；恢复不到才报错。只有 123 云盘明确返回
+     * 业务错误或请求确定未发出时，小文件才回退单步上传。
      */
     private static Mono<Pan123Service.CreateUploadResult> createUploadOrEmpty(
             Pan123Service service, Pan123Credential credential, Target target, String md5,
-            long size, boolean smallFile) {
+            long size, boolean smallFile, Optional<Set<Long>> existingFiles) {
         return service.createUpload(credential, target.rootFolderId(), target.apiFilename(),
                 target.containDir(), target.duplicate(), target.spaceType(), md5, size)
             .onErrorResume(error -> {
                 if (isUnknownOutcome(error)) {
+                    if (existingFiles.isEmpty()) {
+                        log.warn("123 云盘创建上传任务结果未知，但无法确认上传前目标目录状态，"
+                            + "放弃恢复以避免误用已有文件: {}", Pan123Service.describeError(error));
+                        return Mono.error(error);
+                    }
                     log.warn("123 云盘创建上传任务结果未知，尝试按文件列表恢复: {}",
                         Pan123Service.describeError(error));
                     return service.recoverUploadedFileId(credential, target.rootFolderId(),
                             target.apiFilename(), target.containDir(), target.spaceType(),
-                            md5, size)
-                        // 恢复的文件不是秒传命中，单独保持 reuse=false，仅携带 fileId
+                            md5, size, existingFiles.get())
+                        // 恢复的文件不是秒传命中，标记 recovered=true，直接作为上传结果
                         .map(fileId -> new Pan123Service.CreateUploadResult(false, fileId, "",
-                            0L, List.of()))
+                            0L, List.of(), true))
                         .onErrorResume(recoverError -> {
                             log.warn("恢复创建上传任务结果失败: {}",
                                 Pan123Service.describeError(recoverError));
@@ -121,19 +156,34 @@ final class Pan123UploadPipeline {
                                                     Pan123Credential credential,
                                                     Content content,
                                                     Pan123Service.CreateUploadResult created,
-                                                    boolean smallFile, long size) {
-        // fileId>0 表示已经得到目标文件：秒传命中或按文件列表恢复的结果。
-        if (created.fileId() > 0) {
-            // 秒传与恢复得到的都是目标目录下的独立 fileID，直链失败时可安全回收。
-            return Mono.just(created.fileId());
+                                                    boolean smallFile, long size,
+                                                    Target target, String md5,
+                                                    Optional<Set<Long>> existingFiles) {
+        // 按文件列表恢复得到的目标文件，直接作为上传结果
+        if (created.recovered()) {
+            if (created.fileId() > 0) {
+                return Mono.just(created.fileId());
+            }
+            return Mono.error(new IllegalStateException("恢复上传文件失败: 缺少 fileID"));
         }
         if (created.reuse()) {
-            if (smallFile) {
-                log.warn("123 云盘秒传响应缺少 fileID，回退单步上传");
-                return Mono.empty();
+            if (created.fileId() > 0) {
+                // 秒传得到的是目标目录下的独立 fileID，直链失败时可安全回收。
+                return Mono.just(created.fileId());
             }
-            return Mono.error(new IllegalStateException("123 云盘秒传响应缺少 fileID"));
+            // 秒传命中但响应缺少 fileID：服务端可能已创建独立文件，只能恢复，不能回退
+            // 单步上传重复上传整份内容
+            log.warn("123 云盘秒传响应缺少 fileID，尝试按文件列表恢复");
+            if (existingFiles.isEmpty()) {
+                return Mono.error(new IllegalStateException("123 云盘秒传响应缺少 fileID"));
+            }
+            return service.recoverUploadedFileId(credential, target.rootFolderId(),
+                    target.apiFilename(), target.containDir(), target.spaceType(), md5, size,
+                    existingFiles.get())
+                .switchIfEmpty(Mono.error(
+                    new IllegalStateException("123 云盘秒传响应缺少 fileID")));
         }
+        // 非秒传响应中的 fileID 不代表上传已完成，必须继续上传分片并完成
         if (!StringUtils.hasText(created.preuploadId()) || created.sliceSize() <= 0) {
             if (smallFile) {
                 log.warn("123 云盘上传任务响应缺少分片信息，回退单步上传，preuploadID={}",

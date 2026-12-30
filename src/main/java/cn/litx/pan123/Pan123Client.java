@@ -204,7 +204,7 @@ public class Pan123Client {
         if (!StringUtils.hasText(body)) {
             if (httpStatus >= 300) {
                 throw new Pan123ApiException(-1, "123 云盘接口返回 HTTP " + httpStatus + " 空响应",
-                    headerTraceId, httpStatus >= 500);
+                    headerTraceId, isUnknownOutcomeStatus(httpStatus));
             }
             return new Pan123Response(0, "ok", null, headerTraceId);
         }
@@ -214,9 +214,11 @@ public class Pan123Client {
                 if (httpStatus >= 300) {
                     throw new Pan123ApiException(-1,
                         "123 云盘接口返回 HTTP " + httpStatus + ": " + abbreviate(body),
-                        headerTraceId, httpStatus >= 500);
+                        headerTraceId, isUnknownOutcomeStatus(httpStatus));
                 }
-                throw new Pan123ApiException(-1, "123 云盘接口返回非 JSON 对象响应", headerTraceId);
+                // 2xx 但响应体结构异常，可能是响应被截断/替换，请求本身可能已执行
+                throw new Pan123ApiException(-1, "123 云盘接口返回非 JSON 对象响应", headerTraceId,
+                    true);
             }
             var codeNode = node.get("code");
             var defaultCode = httpStatus >= 300 ? -1 : 0;
@@ -228,17 +230,26 @@ public class Pan123Client {
             if (httpStatus >= 300 && code == 0) {
                 code = -1;
             }
-            return new Pan123Response(code, message, data, traceId);
+            return new Pan123Response(code, message, data, traceId,
+                isUnknownOutcomeStatus(httpStatus));
         } catch (Pan123ApiException e) {
             throw e;
         } catch (Exception e) {
             if (httpStatus >= 300) {
                 throw new Pan123ApiException(-1,
                     "123 云盘接口返回 HTTP " + httpStatus + ": " + abbreviate(body),
-                    headerTraceId, httpStatus >= 500);
+                    headerTraceId, isUnknownOutcomeStatus(httpStatus));
             }
-            throw new Pan123ApiException(-1, "无法解析 123 云盘响应: " + abbreviate(body), headerTraceId);
+            throw new Pan123ApiException(-1, "无法解析 123 云盘响应: " + abbreviate(body), headerTraceId,
+                true);
         }
+    }
+
+    /**
+     * 这些 HTTP 状态可能来自网关/代理在转发请求后返回，远端是否已处理无法确定。
+     */
+    static boolean isUnknownOutcomeStatus(int httpStatus) {
+        return httpStatus >= 500 || httpStatus == 408;
     }
 
     private static String abbreviate(String body) {
@@ -296,7 +307,7 @@ public class Pan123Client {
         if (throwable instanceof WebClientResponseException e) {
             var status = e.getStatusCode().value();
             return new Pan123ApiException(-1, "123 云盘接口返回 HTTP " + status, null,
-                status >= 500);
+                isUnknownOutcomeStatus(status));
         }
         if (throwable instanceof WebClientRequestException e) {
             var message = "无法连接 123 云盘服务: " + e.getMessage();
@@ -313,7 +324,8 @@ public class Pan123Client {
 
     /**
      * 判断连接异常是否发生在请求发出前（连接被拒绝、DNS 失败、连接超时、TLS 握手失败）。
-     * 这类失败可确定远端未收到请求；其余连接异常（如响应丢失、连接重置）结果未知。
+     * 这类失败可确定远端未收到请求；其余连接异常（如响应丢失、连接重置、请求发出后的
+     * TLS 连接中断）结果未知。
      */
     static boolean isRequestNotSent(Throwable throwable) {
         for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
@@ -323,11 +335,30 @@ public class Pan123Client {
                 || cause instanceof java.net.PortUnreachableException
                 || cause instanceof java.nio.channels.UnresolvedAddressException
                 || cause instanceof io.netty.channel.ConnectTimeoutException
-                || cause instanceof javax.net.ssl.SSLException) {
+                || isTlsHandshakeFailure(cause)) {
                 return true;
             }
             if (cause == cause.getCause()) {
                 break;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 仅将 TLS 握手阶段失败视为请求未发出。请求发出后连接中断同样可能表现为
+     * {@link javax.net.ssl.SSLException}（如连接重置），这类结果未知，不能归为未发出。
+     */
+    private static boolean isTlsHandshakeFailure(Throwable cause) {
+        if (cause instanceof javax.net.ssl.SSLHandshakeException) {
+            return true;
+        }
+        // Netty 的握手异常类未直接依赖 netty-handler 时按类名识别
+        for (Class<?> type = cause.getClass(); type != null; type = type.getSuperclass()) {
+            var name = type.getName();
+            if ("io.netty.handler.ssl.SslHandshakeException".equals(name)
+                || "io.netty.handler.ssl.SslHandshakeTimeoutException".equals(name)) {
+                return true;
             }
         }
         return false;
