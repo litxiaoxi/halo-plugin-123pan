@@ -201,10 +201,54 @@ class Pan123ClientTest {
     void networkErrorsAreMapped() {
         var timeout = Pan123Client.mapNetworkError(new java.util.concurrent.TimeoutException("t"));
         assertTrue(timeout instanceof IllegalStateException);
+        assertFalse(timeout instanceof Pan123RequestNotSentException);
         assertTrue(timeout.getMessage().contains("超时"));
 
         var same = new IllegalStateException("x");
         assertEquals(same, Pan123Client.mapNetworkError(same));
+    }
+
+    @Test
+    void requestNotSentErrorsAreDistinguishedFromUnknownOutcomes() {
+        var refused = new org.springframework.web.reactive.function.client.WebClientRequestException(
+            new java.net.ConnectException("connection refused"),
+            org.springframework.http.HttpMethod.POST,
+            java.net.URI.create("https://open-api.123pan.com/upload/v2/file/create"),
+            new org.springframework.http.HttpHeaders());
+        var mappedRefused = Pan123Client.mapNetworkError(refused);
+        assertTrue(mappedRefused instanceof Pan123RequestNotSentException);
+
+        var unknownHost = new org.springframework.web.reactive.function.client.WebClientRequestException(
+            new java.net.UnknownHostException("open-api.123pan.com"),
+            org.springframework.http.HttpMethod.POST,
+            java.net.URI.create("https://open-api.123pan.com/upload/v2/file/create"),
+            new org.springframework.http.HttpHeaders());
+        assertTrue(Pan123Client.mapNetworkError(unknownHost)
+            instanceof Pan123RequestNotSentException);
+
+        var reset = new org.springframework.web.reactive.function.client.WebClientRequestException(
+            new RuntimeException("connection reset"),
+            org.springframework.http.HttpMethod.POST,
+            java.net.URI.create("https://open-api.123pan.com/upload/v2/file/create"),
+            new org.springframework.http.HttpHeaders());
+        var mappedReset = Pan123Client.mapNetworkError(reset);
+        assertTrue(mappedReset instanceof IllegalStateException);
+        assertFalse(mappedReset instanceof Pan123RequestNotSentException);
+    }
+
+    @Test
+    void gatewayHttpErrorsMarkOutcomeUnknown() {
+        var empty504 = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(504, "t", ""));
+        assertTrue(empty504.isOutcomeUnknown());
+
+        var html502 = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(502, "t", "<html>bad gateway</html>"));
+        assertTrue(html502.isOutcomeUnknown());
+
+        var badRequest400 = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(400, "t", ""));
+        assertFalse(badRequest400.isOutcomeUnknown());
     }
 
     @Test

@@ -204,7 +204,7 @@ public class Pan123Client {
         if (!StringUtils.hasText(body)) {
             if (httpStatus >= 300) {
                 throw new Pan123ApiException(-1, "123 云盘接口返回 HTTP " + httpStatus + " 空响应",
-                    headerTraceId);
+                    headerTraceId, httpStatus >= 500);
             }
             return new Pan123Response(0, "ok", null, headerTraceId);
         }
@@ -213,7 +213,8 @@ public class Pan123Client {
             if (!node.isObject()) {
                 if (httpStatus >= 300) {
                     throw new Pan123ApiException(-1,
-                        "123 云盘接口返回 HTTP " + httpStatus + ": " + abbreviate(body), headerTraceId);
+                        "123 云盘接口返回 HTTP " + httpStatus + ": " + abbreviate(body),
+                        headerTraceId, httpStatus >= 500);
                 }
                 throw new Pan123ApiException(-1, "123 云盘接口返回非 JSON 对象响应", headerTraceId);
             }
@@ -233,7 +234,8 @@ public class Pan123Client {
         } catch (Exception e) {
             if (httpStatus >= 300) {
                 throw new Pan123ApiException(-1,
-                    "123 云盘接口返回 HTTP " + httpStatus + ": " + abbreviate(body), headerTraceId);
+                    "123 云盘接口返回 HTTP " + httpStatus + ": " + abbreviate(body),
+                    headerTraceId, httpStatus >= 500);
             }
             throw new Pan123ApiException(-1, "无法解析 123 云盘响应: " + abbreviate(body), headerTraceId);
         }
@@ -292,16 +294,43 @@ public class Pan123Client {
      */
     public static Throwable mapNetworkError(Throwable throwable) {
         if (throwable instanceof WebClientResponseException e) {
-            return new Pan123ApiException(-1,
-                "123 云盘接口返回 HTTP " + e.getStatusCode().value(), null);
+            var status = e.getStatusCode().value();
+            return new Pan123ApiException(-1, "123 云盘接口返回 HTTP " + status, null,
+                status >= 500);
         }
         if (throwable instanceof WebClientRequestException e) {
-            return new IllegalStateException("无法连接 123 云盘服务: " + e.getMessage(), e);
+            var message = "无法连接 123 云盘服务: " + e.getMessage();
+            if (isRequestNotSent(e)) {
+                return new Pan123RequestNotSentException(message, e);
+            }
+            return new IllegalStateException(message, e);
         }
         if (throwable instanceof TimeoutException e) {
             return new IllegalStateException("123 云盘接口请求超时，请稍后重试", e);
         }
         return throwable;
+    }
+
+    /**
+     * 判断连接异常是否发生在请求发出前（连接被拒绝、DNS 失败、连接超时、TLS 握手失败）。
+     * 这类失败可确定远端未收到请求；其余连接异常（如响应丢失、连接重置）结果未知。
+     */
+    static boolean isRequestNotSent(Throwable throwable) {
+        for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.net.ConnectException
+                || cause instanceof java.net.UnknownHostException
+                || cause instanceof java.net.NoRouteToHostException
+                || cause instanceof java.net.PortUnreachableException
+                || cause instanceof java.nio.channels.UnresolvedAddressException
+                || cause instanceof io.netty.channel.ConnectTimeoutException
+                || cause instanceof javax.net.ssl.SSLException) {
+                return true;
+            }
+            if (cause == cause.getCause()) {
+                break;
+            }
+        }
+        return false;
     }
 
     public record AccessToken(String accessToken, Instant expiredAt) {

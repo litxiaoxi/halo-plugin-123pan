@@ -10,10 +10,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.MultipartBodyBuilder;
 import org.springframework.stereotype.Service;
@@ -130,22 +132,51 @@ public class Pan123Service {
                                                  boolean containDir, Long duplicate,
                                                  Integer spaceType, Path file,
                                                  String filePartName, String etag, long size) {
+        return singleUploadWithResource(credential, uploadBase, parentFileId, apiFilename,
+            containDir, duplicate, spaceType, () -> new FileSystemResource(file), filePartName,
+            etag, size);
+    }
+
+    /**
+     * 单步上传内存中的字节内容（策略校验等无需落盘的小文件）。
+     */
+    public Mono<SingleUploadResult> singleUploadBytes(Pan123Credential credential,
+                                                      String uploadBase, long parentFileId,
+                                                      String apiFilename, boolean containDir,
+                                                      Long duplicate, Integer spaceType,
+                                                      byte[] content, String filePartName,
+                                                      String etag, long size) {
+        return singleUploadWithResource(credential, uploadBase, parentFileId, apiFilename,
+            containDir, duplicate, spaceType, () -> new ByteArrayResource(content), filePartName,
+            etag, size);
+    }
+
+    private Mono<SingleUploadResult> singleUploadWithResource(Pan123Credential credential,
+                                                              String uploadBase,
+                                                              long parentFileId,
+                                                              String apiFilename,
+                                                              boolean containDir,
+                                                              Long duplicate,
+                                                              Integer spaceType,
+                                                              Supplier<Resource> fileSupplier,
+                                                              String filePartName,
+                                                              String etag, long size) {
         return singleUploadAttempt(credential, uploadBase, parentFileId, apiFilename, containDir,
-            duplicate, spaceType, file, filePartName, etag, size, true);
+            duplicate, spaceType, fileSupplier, filePartName, etag, size, true);
     }
 
     private Mono<SingleUploadResult> singleUploadAttempt(Pan123Credential credential,
                                                          String uploadBase, long parentFileId,
                                                          String apiFilename, boolean containDir,
                                                          Long duplicate, Integer spaceType,
-                                                         Path file, String filePartName,
-                                                         String etag, long size,
-                                                         boolean allowRetry) {
+                                                         Supplier<Resource> fileSupplier,
+                                                         String filePartName, String etag,
+                                                         long size, boolean allowRetry) {
         var base = Pan123Client.requireAllowedUploadBase(uploadBase);
         var url = base + "/upload/v2/file/single/create";
         return execute(credential, token -> {
                 var builder = new MultipartBodyBuilder();
-                builder.part("file", new FileSystemResource(file))
+                builder.part("file", fileSupplier.get())
                     .filename(filePartName)
                     .contentType(MediaType.APPLICATION_OCTET_STREAM);
                 builder.part("parentFileID", String.valueOf(parentFileId));
@@ -182,7 +213,7 @@ public class Pan123Service {
                         // 沿用 duplicate=1 或省略参数会被服务端改名为 name(1).ext 造成重复文件
                         .then(Mono.defer(() -> singleUploadAttempt(credential, uploadBase,
                             parentFileId, apiFilename, containDir, DUPLICATE_OVERWRITE,
-                            spaceType, file, filePartName, etag, size, false))));
+                            spaceType, fileSupplier, filePartName, etag, size, false))));
             });
     }
 
@@ -226,6 +257,17 @@ public class Pan123Service {
             }));
     }
 
+    /**
+     * 上传请求结果未知时（如创建任务响应丢失），按目标目录 + 文件名 + 大小 + etag 分页查找
+     * 已创建的文件，找到返回 fileId，找不到返回空。用于避免重复上传产生孤儿文件。
+     */
+    public Mono<Long> recoverUploadedFileId(Pan123Credential credential, long parentFileId,
+                                            String apiFilename, boolean containDir,
+                                            Integer spaceType, String etag, long size) {
+        return recoverSingleUpload(credential, parentFileId, apiFilename, containDir, spaceType,
+            etag, size, 0).map(SingleUploadResult::fileId);
+    }
+
     private Mono<SingleUploadResult> recoverSingleUpload(Pan123Credential credential,
                                                          long parentFileId, String apiFilename,
                                                          boolean containDir, Integer spaceType,
@@ -254,11 +296,10 @@ public class Pan123Service {
                 .filter(item -> item.type() == 0 && item.trashed() == 0
                     && expectedFilename.equals(item.filename())
                     && item.size() == size
-                    && (!StringUtils.hasText(item.etag()) || !StringUtils.hasText(etag)
-                        || etag.equalsIgnoreCase(item.etag())))
+                    && matchesRecoveredEtag(item.etag(), etag))
                 .next()
                 .map(item -> {
-                    log.info("已通过文件列表恢复单步上传文件，fileId={}, filename={}",
+                    log.info("已通过文件列表恢复上传文件，fileId={}, filename={}",
                         item.fileId(), expectedFilename);
                     return new SingleUploadResult(item.fileId(), true);
                 }))
@@ -270,6 +311,17 @@ public class Pan123Service {
                     .then(Mono.defer(() -> recoverSingleUpload(credential, parentFileId,
                         apiFilename, containDir, spaceType, etag, size, attempt + 1)));
             }));
+    }
+
+    /**
+     * 期望 etag 非空时要求列表项 etag 完全一致：列表响应缺少 etag 时不能仅凭文件名和大小
+     * 认定是本次上传的文件，否则可能把目标目录中已有的同名文件误认为上传结果。
+     */
+    private static boolean matchesRecoveredEtag(String itemEtag, String expectedEtag) {
+        if (StringUtils.hasText(expectedEtag)) {
+            return StringUtils.hasText(itemEtag) && expectedEtag.equalsIgnoreCase(itemEtag);
+        }
+        return true;
     }
 
     public Mono<CreateUploadResult> createUpload(Pan123Credential credential, long parentFileId,
@@ -401,6 +453,38 @@ public class Pan123Service {
                     });
                 case longLink -> DirectLinkUtils.longLink(apiDirectUrl);
             });
+    }
+
+    /**
+     * 获取直链；失败时回收本次上传产生的文件并返回原始直链错误。
+     */
+    public Mono<String> getDirectLinkUrlOrTrash(Pan123Credential credential, long fileId,
+                                                Pan123Properties.DirectLinkMode mode) {
+        return getDirectLinkUrl(credential, fileId, mode)
+            .onErrorResume(error -> trash(credential, List.of(fileId))
+                .onErrorResume(trashError -> {
+                    log.warn("回收获取直链失败的 123 云盘文件失败，fileId={}, reason={}",
+                        fileId, describeError(trashError));
+                    return Mono.empty();
+                })
+                .then(Mono.error(error)));
+    }
+
+    /**
+     * 将异常格式化为日志描述：123 云盘业务异常带 code 与 traceId。
+     */
+    static String describeError(Throwable error) {
+        if (error instanceof Pan123ApiException apiError) {
+            var message = StringUtils.hasText(apiError.getMessage())
+                ? apiError.getMessage() : "123 云盘接口调用失败";
+            return "code=" + apiError.getCode()
+                + (StringUtils.hasText(apiError.getTraceId())
+                    ? ", traceId=" + apiError.getTraceId() : "")
+                + ", message=" + message;
+        }
+        var name = error.getClass().getSimpleName();
+        return StringUtils.hasText(error.getMessage())
+            ? name + ": " + error.getMessage() : name;
     }
 
     private Mono<String> fetchDirectLinkUrl(Pan123Credential credential, long fileId) {

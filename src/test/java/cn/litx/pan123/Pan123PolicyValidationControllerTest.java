@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -18,8 +19,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -32,6 +31,7 @@ class Pan123PolicyValidationControllerTest {
     private static final String DOMAIN = "https://openapi-upload.123242.com";
     private static final String DIRECT_URL =
         "https://1843810803.cdn.123clouddisk.com/1843810803/321#";
+    private static final String PREUPLOAD_ID = "pre-validation";
 
     private final Pan123Service service = mock(Pan123Service.class);
     private final Pan123CredentialResolver resolver = mock(Pan123CredentialResolver.class);
@@ -50,15 +50,24 @@ class Pan123PolicyValidationControllerTest {
         when(resolver.resolve("sec")).thenReturn(Mono.just(CREDENTIAL));
         when(service.listFiles(CREDENTIAL, 10L, 1, null, null, null))
             .thenReturn(Mono.just(new Pan123Service.FileListResult(-1L, List.of())));
-        when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(DOMAIN));
+        when(service.getDirectLinkUrlOrTrash(any(), anyLong(), any())).thenCallRealMethod();
+    }
+
+    private void stubCreatedUpload(long fileId, Integer spaceType) {
+        when(service.createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false), isNull(),
+            eq(spaceType), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(false, 0L, PREUPLOAD_ID,
+                16_777_216L, List.of(DOMAIN))));
+        when(service.uploadSlice(eq(CREDENTIAL), eq(DOMAIN), eq(PREUPLOAD_ID), eq(1),
+            any(byte[].class))).thenReturn(Mono.empty());
+        when(service.completeUpload(CREDENTIAL, PREUPLOAD_ID))
+            .thenReturn(Mono.just(new Pan123Service.CompleteUploadResult(true, fileId)));
     }
 
     @Test
-    void validationUploadsTestFileChecksDirectLinkAndCleansUp() {
+    void validationUploadsTestFileViaCreateUploadChecksDirectLinkAndCleansUp() {
         stubListOk();
-        when(service.singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(), eq(false),
-            isNull(), isNull(), any(Path.class), anyString(), anyString(), anyLong()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(321L, true)));
+        stubCreatedUpload(321L, null);
         when(service.getDirectLinkUrl(CREDENTIAL, 321L,
             Pan123Properties.DirectLinkMode.longLink))
             .thenReturn(Mono.just(DIRECT_URL));
@@ -66,29 +75,127 @@ class Pan123PolicyValidationControllerTest {
 
         assertNull(controller.validatePolicyConfig(properties("longLink")).block());
 
-        var pathCaptor = ArgumentCaptor.forClass(Path.class);
         var filenameCaptor = ArgumentCaptor.forClass(String.class);
         var etagCaptor = ArgumentCaptor.forClass(String.class);
         var sizeCaptor = ArgumentCaptor.forClass(Long.class);
-        verify(service).singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L),
-            filenameCaptor.capture(), eq(false), isNull(), isNull(), pathCaptor.capture(),
-            anyString(), etagCaptor.capture(), sizeCaptor.capture());
+        verify(service).createUpload(eq(CREDENTIAL), eq(10L), filenameCaptor.capture(),
+            eq(false), isNull(), isNull(), etagCaptor.capture(), sizeCaptor.capture());
         assertTrue(filenameCaptor.getValue()
             .matches("halo-pan123-validation-\\d+\\.txt"), filenameCaptor.getValue());
         assertTrue(etagCaptor.getValue().matches("[0-9a-f]{32}"), etagCaptor.getValue());
         assertTrue(sizeCaptor.getValue() > 0);
-        assertFalse(Files.exists(pathCaptor.getValue()));
+        verify(service).uploadSlice(eq(CREDENTIAL), eq(DOMAIN), eq(PREUPLOAD_ID), eq(1),
+            any(byte[].class));
+        verify(service).completeUpload(CREDENTIAL, PREUPLOAD_ID);
         verify(service).getDirectLinkUrl(CREDENTIAL, 321L,
             Pan123Properties.DirectLinkMode.longLink);
         verify(service).trash(CREDENTIAL, List.of(321L));
     }
 
     @Test
+    void validationHandlesReuseWithoutSliceUpload() {
+        stubListOk();
+        when(service.createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false), isNull(),
+            isNull(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 322L, "", 0L,
+                List.of())));
+        when(service.getDirectLinkUrl(CREDENTIAL, 322L,
+            Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+        when(service.trash(CREDENTIAL, List.of(322L))).thenReturn(Mono.empty());
+
+        assertNull(controller.validatePolicyConfig(properties("shortLink")).block());
+
+        verify(service, never()).uploadSlice(any(), anyString(), anyString(), anyInt(),
+            any(byte[].class));
+        verify(service, never()).completeUpload(any(), anyString());
+        verify(service).trash(CREDENTIAL, List.of(322L));
+    }
+
+    @Test
+    void validationContinuesTaskViaUploadDomainWhenResponseHasNoAllowedServer() {
+        stubListOk();
+        when(service.createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false), isNull(),
+            isNull(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(false, 0L, PREUPLOAD_ID,
+                16_777_216L, List.of("http://openapi-upload.123242.com"))));
+        when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(DOMAIN));
+        when(service.uploadSlice(eq(CREDENTIAL), eq(DOMAIN), eq(PREUPLOAD_ID), eq(1),
+            any(byte[].class))).thenReturn(Mono.empty());
+        when(service.completeUpload(CREDENTIAL, PREUPLOAD_ID))
+            .thenReturn(Mono.just(new Pan123Service.CompleteUploadResult(true, 321L)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 321L,
+            Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+        when(service.trash(CREDENTIAL, List.of(321L))).thenReturn(Mono.empty());
+
+        assertNull(controller.validatePolicyConfig(properties("shortLink")).block());
+
+        verify(service).uploadSlice(eq(CREDENTIAL), eq(DOMAIN), eq(PREUPLOAD_ID), eq(1),
+            any(byte[].class));
+        verify(service).completeUpload(CREDENTIAL, PREUPLOAD_ID);
+        verify(service, never()).singleUploadBytes(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void validationRetriesSliceFailure() {
+        stubListOk();
+        when(service.createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false), isNull(),
+            isNull(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(false, 0L, PREUPLOAD_ID,
+                16_777_216L, List.of(DOMAIN))));
+        var sliceCalls = new int[] {0};
+        when(service.uploadSlice(eq(CREDENTIAL), eq(DOMAIN), eq(PREUPLOAD_ID), eq(1),
+            any(byte[].class))).thenAnswer(invocation -> {
+                if (sliceCalls[0]++ == 0) {
+                    return Mono.error(new Pan123ApiException(-1, "temporary", null));
+                }
+                return Mono.empty();
+            });
+        when(service.completeUpload(CREDENTIAL, PREUPLOAD_ID))
+            .thenReturn(Mono.just(new Pan123Service.CompleteUploadResult(true, 321L)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 321L,
+            Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+        when(service.trash(CREDENTIAL, List.of(321L))).thenReturn(Mono.empty());
+
+        assertNull(controller.validatePolicyConfig(properties("shortLink")).block());
+
+        verify(service, times(2)).uploadSlice(eq(CREDENTIAL), eq(DOMAIN), eq(PREUPLOAD_ID),
+            eq(1), any(byte[].class));
+    }
+
+    @Test
+    void validationFallsBackToSingleUploadWhenCreateRejected() {
+        stubListOk();
+        when(service.createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false), isNull(),
+            isNull(), anyString(), anyLong()))
+            .thenReturn(Mono.error(new Pan123ApiException(500, "temporary", null)));
+        when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(DOMAIN));
+        when(service.singleUploadBytes(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(),
+            eq(false), isNull(), isNull(), any(byte[].class), anyString(), anyString(),
+            anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(323L, true)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 323L,
+            Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+        when(service.trash(CREDENTIAL, List.of(323L))).thenReturn(Mono.empty());
+
+        assertNull(controller.validatePolicyConfig(properties("shortLink")).block());
+
+        verify(service).singleUploadBytes(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(),
+            eq(false), isNull(), isNull(), any(byte[].class), anyString(), anyString(),
+            anyLong());
+        verify(service, never()).uploadSlice(any(), anyString(), anyString(), anyInt(),
+            any(byte[].class));
+        verify(service).trash(CREDENTIAL, List.of(323L));
+    }
+
+    @Test
     void validationTrashesTestFileWhenDirectLinkFails() {
         stubListOk();
-        when(service.singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(), eq(false),
-            isNull(), isNull(), any(Path.class), anyString(), anyString(), anyLong()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(321L, true)));
+        stubCreatedUpload(321L, null);
         when(service.getDirectLinkUrl(CREDENTIAL, 321L,
             Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.error(new Pan123ApiException(5100, "no direct link", null)));
@@ -110,9 +217,7 @@ class Pan123PolicyValidationControllerTest {
     @Test
     void validationKeepsOriginalErrorWhenCleanupAlsoFails() {
         stubListOk();
-        when(service.singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(), eq(false),
-            isNull(), isNull(), any(Path.class), anyString(), anyString(), anyLong()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(321L, true)));
+        stubCreatedUpload(321L, null);
         when(service.getDirectLinkUrl(CREDENTIAL, 321L,
             Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.error(new Pan123ApiException(5100, "no direct link", null)));
@@ -127,9 +232,7 @@ class Pan123PolicyValidationControllerTest {
     @Test
     void validationSucceedsEvenWhenFinalCleanupFails() {
         stubListOk();
-        when(service.singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(), eq(false),
-            isNull(), isNull(), any(Path.class), anyString(), anyString(), anyLong()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(321L, true)));
+        stubCreatedUpload(321L, null);
         when(service.getDirectLinkUrl(CREDENTIAL, 321L,
             Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
@@ -149,16 +252,20 @@ class Pan123PolicyValidationControllerTest {
         var error = assertThrows(ServerWebInputException.class,
             () -> controller.validatePolicyConfig(properties("shortLink")).block());
         assertTrue(error.getReason().contains("folder not found"), error.getReason());
-        verify(service, never()).getUploadDomain(any());
-        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
-            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong());
+        verify(service, never()).createUpload(any(), anyLong(), anyString(), anyBoolean(), any(),
+            any(), anyString(), anyLong());
     }
 
     @Test
     void validationFailsWhenUploadFails() {
         stubListOk();
-        when(service.singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(), eq(false),
-            isNull(), isNull(), any(Path.class), anyString(), anyString(), anyLong()))
+        when(service.createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false), isNull(),
+            isNull(), anyString(), anyLong()))
+            .thenReturn(Mono.error(new Pan123ApiException(-1, "upload failed", null)));
+        when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(DOMAIN));
+        when(service.singleUploadBytes(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(),
+            eq(false), isNull(), isNull(), any(byte[].class), anyString(), anyString(),
+            anyLong()))
             .thenReturn(Mono.error(new Pan123ApiException(-1, "upload failed", null)));
 
         var error = assertThrows(ServerWebInputException.class,
@@ -197,10 +304,8 @@ class Pan123PolicyValidationControllerTest {
         when(resolver.resolve("sec")).thenReturn(Mono.just(CREDENTIAL));
         when(service.listFiles(CREDENTIAL, 10L, 1, null, null, 3))
             .thenReturn(Mono.just(new Pan123Service.FileListResult(-1L, List.of())));
-        when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(DOMAIN));
-        when(service.singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(), eq(false),
-            isNull(), eq(3), any(Path.class), anyString(), anyString(), anyLong()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(321L, true)));
+        when(service.getDirectLinkUrlOrTrash(any(), anyLong(), any())).thenCallRealMethod();
+        stubCreatedUpload(321L, 3);
         when(service.getDirectLinkUrl(CREDENTIAL, 321L,
             Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
@@ -210,8 +315,7 @@ class Pan123PolicyValidationControllerTest {
 
         assertNull(controller.validatePolicyConfig(properties).block());
         verify(service).listFiles(CREDENTIAL, 10L, 1, null, null, 3);
-        verify(service, times(1)).singleUpload(eq(CREDENTIAL), eq(DOMAIN), eq(10L),
-            anyString(), eq(false), isNull(), eq(3), any(Path.class), anyString(), anyString(),
-            anyLong());
+        verify(service, times(1)).createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false),
+            isNull(), eq(3), anyString(), anyLong());
     }
 }

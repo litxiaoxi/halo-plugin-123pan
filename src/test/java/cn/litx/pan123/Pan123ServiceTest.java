@@ -263,6 +263,22 @@ class Pan123ServiceTest {
     }
 
     @Test
+    void singleUploadBytesSendsByteArrayResource() {
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        client.handler = request -> Mono.just(ok("{\"fileID\":9002,\"completed\":true}"));
+
+        var result = service.singleUploadBytes(CREDENTIAL, UPLOAD_BASE, 10L, "small.txt", false,
+            null, null, content, "small.txt", DigestUtils.md5DigestAsHex(content),
+            content.length).block();
+
+        assertNotNull(result);
+        assertEquals(9002L, result.fileId());
+        var parts = multipartValues(client.requests.getFirst().multipart());
+        assertTrue(parts.get("file") instanceof ByteArrayResource);
+        assertEquals(String.valueOf(content.length), parts.get("size"));
+    }
+
+    @Test
     void singleUploadOmitsOptionalFieldsAndReadsFilenameFromHeaders() throws Exception {
         var content = "x".getBytes(StandardCharsets.UTF_8);
         var temp = Files.createTempFile("pan123-service-test-", ".txt");
@@ -356,6 +372,44 @@ class Pan123ServiceTest {
         } finally {
             Files.deleteIfExists(temp);
         }
+    }
+
+    @Test
+    void singleUploadRecoveryRejectsBlankEtagWhenExpectedEtagPresent() throws Exception {
+        var temp = Files.createTempFile("pan123-service-test-", ".txt");
+        try {
+            Files.writeString(temp, "x");
+            client.handler = request -> {
+                if (request.path().contains("single/create")) {
+                    return Mono.just(ok("{\"fileID\":0,\"completed\":false}"));
+                }
+                return Mono.just(ok("""
+                    {"lastFileId":-1,"fileList":[
+                      {"fileId":9999,"filename":"x.txt","type":0,"size":1,"etag":"",
+                       "trashed":0,"parentFileId":10}
+                    ]}
+                    """));
+            };
+            var exception = assertThrows(Pan123ApiException.class,
+                () -> service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, null,
+                    null, temp, "x.txt", "expected-md5", 1).block());
+            assertTrue(exception.getMessage().contains("未完成"), exception.getMessage());
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    @Test
+    void recoverUploadedFileIdRequiresMatchingEtag() {
+        client.handler = request -> Mono.just(ok("""
+            {"lastFileId":-1,"fileList":[
+              {"fileId":8888,"filename":"photo.png","type":0,"size":5,"etag":"other",
+               "trashed":0,"parentFileId":10}
+            ]}
+            """));
+        var recovered = service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false,
+            null, "expected", 5).block();
+        assertEquals(null, recovered);
     }
 
     @Test
@@ -628,6 +682,43 @@ class Pan123ServiceTest {
             () -> service.getDirectLinkUrl(CREDENTIAL, 1L,
                 Pan123Properties.DirectLinkMode.shortLink).block());
         assertTrue(missing.getMessage().contains("开启直链空间"), missing.getMessage());
+    }
+
+    @Test
+    void directLinkOrTrashTrashesCreatedFileAndKeepsOriginalError() {
+        client.handler = request -> {
+            if (request.path().equals("/api/v1/direct-link/url")) {
+                return Mono.just(error(5100, "no permission"));
+            }
+            return Mono.just(ok("{}"));
+        };
+
+        var exception = assertThrows(Pan123ApiException.class,
+            () -> service.getDirectLinkUrlOrTrash(CREDENTIAL, 42L,
+                Pan123Properties.DirectLinkMode.shortLink).block());
+
+        assertEquals(5100, exception.getCode());
+        assertTrue(exception.getMessage().contains("no permission"), exception.getMessage());
+        assertTrue(client.requests.stream().anyMatch(request ->
+            request.path().equals("/api/v1/file/trash")
+                && Map.of("fileIDs", List.of(42L)).equals(request.body())));
+    }
+
+    @Test
+    void directLinkOrTrashKeepsOriginalErrorWhenTrashFails() {
+        client.handler = request -> {
+            if (request.path().equals("/api/v1/direct-link/url")) {
+                return Mono.just(error(5100, "no permission"));
+            }
+            return Mono.just(error(500, "trash failed"));
+        };
+
+        var exception = assertThrows(Pan123ApiException.class,
+            () -> service.getDirectLinkUrlOrTrash(CREDENTIAL, 42L,
+                Pan123Properties.DirectLinkMode.shortLink).block());
+
+        assertEquals(5100, exception.getCode());
+        assertTrue(exception.getMessage().contains("no permission"), exception.getMessage());
     }
 
     // ---------------------------------------------------------------- delete / list
