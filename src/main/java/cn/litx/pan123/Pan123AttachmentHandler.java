@@ -14,6 +14,8 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.pf4j.Extension;
@@ -140,7 +142,17 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                     var apiFilename = FileNameUtils.toApiFilename(logicalPath, containDir);
                     var target = new Pan123UploadPipeline.Target(rootFolderId, apiFilename,
                         containDir, duplicate, properties.spaceTypeValue(), finalFileName);
-                    return uploadFile(credential, properties, fileInfo, target)
+                    // 非覆盖模式下 finalFileName 由 resolveFinalFileName 确认无同名文件（或追加了
+                    // 新后缀），快照已知为空，无需再次全量列举目录；覆盖模式需记录已有同名文件 ID
+                    Mono<Optional<Set<Long>>> existingFilesMono =
+                        properties.getDuplicateFilenameHandling()
+                            == Pan123Properties.DuplicateFilenameHandling.overwrite
+                            ? Pan123UploadPipeline.snapshotExistingFiles(service, credential,
+                                target)
+                            : Mono.just(Optional.of(Set.of()));
+                    return existingFilesMono
+                        .flatMap(existingFiles -> uploadFile(credential, properties, fileInfo,
+                            target, existingFiles))
                         .flatMap(fileId -> service.getDirectLinkUrlOrTrash(credential, fileId,
                                 properties.getDirectLinkMode())
                             .map(directUrl -> buildAttachment(finalFileName, logicalPath,
@@ -192,11 +204,12 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
      */
     private Mono<Long> uploadFile(Pan123Credential credential,
                                   Pan123Properties properties,
-                                  FileAnalyze fileInfo, Pan123UploadPipeline.Target target) {
+                                  FileAnalyze fileInfo, Pan123UploadPipeline.Target target,
+                                  Optional<Set<Long>> existingFiles) {
         boolean smallFile = fileInfo.size() <= properties.singleUploadThresholdBytes();
         return Pan123UploadPipeline.upload(service, credential, target,
             Pan123UploadPipeline.fileContent(fileInfo.path()), fileInfo.md5(), fileInfo.size(),
-            smallFile);
+            smallFile, existingFiles);
     }
 
     private Attachment buildAttachment(String finalFileName, String logicalPath, long size,

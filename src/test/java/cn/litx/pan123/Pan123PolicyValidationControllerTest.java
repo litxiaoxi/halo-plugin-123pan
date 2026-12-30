@@ -92,6 +92,9 @@ class Pan123PolicyValidationControllerTest {
         verify(service).getDirectLinkUrl(CREDENTIAL, 321L,
             Pan123Properties.DirectLinkMode.longLink);
         verify(service).trash(CREDENTIAL, List.of(321L));
+        // 校验文件名唯一，无需为恢复快照额外列举目录
+        verify(service, never()).findExistingUploadFileIds(any(), anyLong(), anyString(),
+            anyBoolean(), any());
     }
 
     @Test
@@ -137,7 +140,7 @@ class Pan123PolicyValidationControllerTest {
             any(byte[].class));
         verify(service).completeUpload(CREDENTIAL, PREUPLOAD_ID);
         verify(service, never()).singleUploadBytes(any(), anyString(), anyLong(), anyString(),
-            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong());
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong(), any());
     }
 
     @Test
@@ -177,7 +180,7 @@ class Pan123PolicyValidationControllerTest {
         when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(DOMAIN));
         when(service.singleUploadBytes(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(),
             eq(false), isNull(), isNull(), any(byte[].class), anyString(), anyString(),
-            anyLong()))
+            anyLong(), any()))
             .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(323L, true)));
         when(service.getDirectLinkUrl(CREDENTIAL, 323L,
             Pan123Properties.DirectLinkMode.shortLink))
@@ -188,7 +191,7 @@ class Pan123PolicyValidationControllerTest {
 
         verify(service).singleUploadBytes(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(),
             eq(false), isNull(), isNull(), any(byte[].class), anyString(), anyString(),
-            anyLong());
+            anyLong(), any());
         verify(service, never()).uploadSlice(any(), anyString(), anyString(), anyInt(),
             any(byte[].class));
         verify(service).trash(CREDENTIAL, List.of(323L));
@@ -267,7 +270,7 @@ class Pan123PolicyValidationControllerTest {
         when(service.getUploadDomain(CREDENTIAL)).thenReturn(Mono.just(DOMAIN));
         when(service.singleUploadBytes(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(),
             eq(false), isNull(), isNull(), any(byte[].class), anyString(), anyString(),
-            anyLong()))
+            anyLong(), any()))
             .thenReturn(Mono.error(new Pan123ApiException(-1, "upload failed", null)));
 
         var error = assertThrows(ServerWebInputException.class,

@@ -304,6 +304,11 @@ public class Pan123Client {
      * 将网络层异常转换为统一异常。
      */
     public static Throwable mapNetworkError(Throwable throwable) {
+        if (throwable instanceof IllegalStateException) {
+            // 已映射过的异常（含 Pan123RequestNotSentException）不再处理，避免丢失
+            // “请求未发出”的分类或被二次包装
+            return throwable;
+        }
         if (throwable instanceof WebClientResponseException e) {
             var status = e.getStatusCode().value();
             return new Pan123ApiException(-1, "123 云盘接口返回 HTTP " + status, null,
@@ -319,7 +324,47 @@ public class Pan123Client {
         if (throwable instanceof TimeoutException e) {
             return new IllegalStateException("123 云盘接口请求超时，请稍后重试", e);
         }
+        if (isTransportFailure(throwable)) {
+            return new IllegalStateException("123 云盘接口通信异常，请稍后重试: "
+                + throwable.getMessage(), throwable);
+        }
         return throwable;
+    }
+
+    /**
+     * 收到响应头后读取响应体阶段抛出的传输异常（读取超时、连接被提前关闭、连接重置等）：
+     * 请求可能已被远端处理（如已创建文件），必须归类为结果未知，统一映射为
+     * {@link IllegalStateException}，避免原始 Netty/IO 异常直接暴露或绕过恢复逻辑。
+     */
+    private static boolean isTransportFailure(Throwable throwable) {
+        for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.io.IOException
+                || cause instanceof java.util.concurrent.TimeoutException
+                || cause instanceof io.netty.channel.ChannelException
+                || "reactor.netty.http.client.PrematureCloseException".equals(
+                    cause.getClass().getName())) {
+                return true;
+            }
+            if (cause == cause.getCause()) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 上传类请求错误是否属于结果未知：请求可能已到达远端并产生副作用，需要先按文件列表恢复，
+     * 不能直接重传或回退。请求确定未发出（{@link Pan123RequestNotSentException}）
+     * 与明确业务拒绝不算未知。创建任务与单步上传共用同一判定。
+     */
+    static boolean isUnknownOutcome(Throwable error) {
+        if (error instanceof Pan123RequestNotSentException) {
+            return false;
+        }
+        if (error instanceof Pan123ApiException apiError) {
+            return apiError.isOutcomeUnknown();
+        }
+        return error instanceof IllegalStateException;
     }
 
     /**

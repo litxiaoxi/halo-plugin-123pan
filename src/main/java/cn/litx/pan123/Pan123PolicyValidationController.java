@@ -2,6 +2,8 @@ package cn.litx.pan123;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.DigestUtils;
@@ -59,9 +61,10 @@ public class Pan123PolicyValidationController {
                 var target = new Pan123UploadPipeline.Target(rootFolderId, filename, false, null,
                     spaceType, filename);
                 boolean smallFile = content.length <= properties.singleUploadThresholdBytes();
+                // 校验文件名带时间戳且唯一，上传前目标目录不存在同名文件，无需额外列举目录
                 return Pan123UploadPipeline.upload(service, credential, target,
                         Pan123UploadPipeline.bytesContent(content), md5, content.length,
-                        smallFile)
+                        smallFile, Optional.of(Set.of()))
                     .flatMap(fileId -> service.getDirectLinkUrlOrTrash(credential, fileId,
                             properties.getDirectLinkMode())
                         .then(service.trash(credential, List.of(fileId))

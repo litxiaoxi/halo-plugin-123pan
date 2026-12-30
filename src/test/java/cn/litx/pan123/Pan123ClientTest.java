@@ -209,6 +209,31 @@ class Pan123ClientTest {
     }
 
     @Test
+    void bodyReadTransportErrorsAreMappedAsUnknownOutcome() {
+        var reset = Pan123Client.mapNetworkError(new java.io.IOException("connection reset"));
+        assertTrue(reset instanceof IllegalStateException);
+        assertFalse(reset instanceof Pan123RequestNotSentException);
+        assertTrue(Pan123Client.isUnknownOutcome(reset));
+
+        var readTimeout = Pan123Client.mapNetworkError(
+            new io.netty.channel.ChannelException("read timeout"));
+        assertTrue(readTimeout instanceof IllegalStateException);
+        assertTrue(Pan123Client.isUnknownOutcome(readTimeout));
+    }
+
+    @Test
+    void unknownOutcomeClassificationRules() {
+        assertFalse(Pan123Client.isUnknownOutcome(
+            new Pan123RequestNotSentException("refused", null)));
+        assertTrue(Pan123Client.isUnknownOutcome(
+            new Pan123ApiException(-1, "gateway", null, true)));
+        assertFalse(Pan123Client.isUnknownOutcome(
+            new Pan123ApiException(500, "rejected", null, false)));
+        assertTrue(Pan123Client.isUnknownOutcome(new IllegalStateException("timeout")));
+        assertFalse(Pan123Client.isUnknownOutcome(new IllegalArgumentException("bad")));
+    }
+
+    @Test
     void requestNotSentErrorsAreDistinguishedFromUnknownOutcomes() {
         var refused = new org.springframework.web.reactive.function.client.WebClientRequestException(
             new java.net.ConnectException("connection refused"),

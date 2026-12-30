@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -62,6 +63,10 @@ public class Pan123Service {
                                       Function<String, Mono<Pan123Response>> request,
                                       boolean refreshed, int rateRetries) {
         return tokenManager.getToken(credential)
+            // 获取 token 失败说明业务请求未发出，但这不是“上传请求未发出”的证据：
+            // 不能保留 Pan123RequestNotSentException 触发单步上传回退或重复重试
+            .onErrorMap(error -> error instanceof Pan123RequestNotSentException
+                ? new IllegalStateException(error.getMessage(), error) : error)
             .flatMap(token -> request.apply(token)
                 .flatMap(response -> handle(credential, request, response, token, refreshed,
                     rateRetries)));
@@ -134,9 +139,23 @@ public class Pan123Service {
                                                  boolean containDir, Long duplicate,
                                                  Integer spaceType, Path file,
                                                  String filePartName, String etag, long size) {
+        return singleUpload(credential, uploadBase, parentFileId, apiFilename, containDir,
+            duplicate, spaceType, file, filePartName, etag, size, Optional.of(Set.of()));
+    }
+
+    /**
+     * 带上传前快照的单步上传：{@code existingFileIds} 为上传前目标目录中已存在的同名文件 ID，
+     * 结果未知或响应未完成时恢复查询会排除这些 ID；为空表示快照不可用，此时放弃恢复。
+     */
+    public Mono<SingleUploadResult> singleUpload(Pan123Credential credential, String uploadBase,
+                                                 long parentFileId, String apiFilename,
+                                                 boolean containDir, Long duplicate,
+                                                 Integer spaceType, Path file,
+                                                 String filePartName, String etag, long size,
+                                                 Optional<Set<Long>> existingFileIds) {
         return singleUploadWithResource(credential, uploadBase, parentFileId, apiFilename,
             containDir, duplicate, spaceType, () -> new FileSystemResource(file), filePartName,
-            etag, size);
+            etag, size, existingFileIds);
     }
 
     /**
@@ -148,9 +167,20 @@ public class Pan123Service {
                                                       Long duplicate, Integer spaceType,
                                                       byte[] content, String filePartName,
                                                       String etag, long size) {
+        return singleUploadBytes(credential, uploadBase, parentFileId, apiFilename, containDir,
+            duplicate, spaceType, content, filePartName, etag, size, Optional.of(Set.of()));
+    }
+
+    public Mono<SingleUploadResult> singleUploadBytes(Pan123Credential credential,
+                                                      String uploadBase, long parentFileId,
+                                                      String apiFilename, boolean containDir,
+                                                      Long duplicate, Integer spaceType,
+                                                      byte[] content, String filePartName,
+                                                      String etag, long size,
+                                                      Optional<Set<Long>> existingFileIds) {
         return singleUploadWithResource(credential, uploadBase, parentFileId, apiFilename,
             containDir, duplicate, spaceType, () -> new ByteArrayResource(content), filePartName,
-            etag, size);
+            etag, size, existingFileIds);
     }
 
     private Mono<SingleUploadResult> singleUploadWithResource(Pan123Credential credential,
@@ -162,9 +192,10 @@ public class Pan123Service {
                                                               Integer spaceType,
                                                               Supplier<Resource> fileSupplier,
                                                               String filePartName,
-                                                              String etag, long size) {
+                                                              String etag, long size,
+                                                              Optional<Set<Long>> existingFileIds) {
         return singleUploadAttempt(credential, uploadBase, parentFileId, apiFilename, containDir,
-            duplicate, spaceType, fileSupplier, filePartName, etag, size, true);
+            duplicate, spaceType, fileSupplier, filePartName, etag, size, existingFileIds, true);
     }
 
     private Mono<SingleUploadResult> singleUploadAttempt(Pan123Credential credential,
@@ -173,7 +204,9 @@ public class Pan123Service {
                                                          Long duplicate, Integer spaceType,
                                                          Supplier<Resource> fileSupplier,
                                                          String filePartName, String etag,
-                                                         long size, boolean allowRetry) {
+                                                         long size,
+                                                         Optional<Set<Long>> existingFileIds,
+                                                         boolean allowAnotherAttempt) {
         var base = Pan123Client.requireAllowedUploadBase(uploadBase);
         var url = base + "/upload/v2/file/single/create";
         return execute(credential, token -> {
@@ -197,37 +230,48 @@ public class Pan123Service {
                 return client.postMultipart(url, token, builder);
             })
             .flatMap(response -> handleSingleUploadResponse(credential, parentFileId, apiFilename,
-                containDir, spaceType, etag, size, response))
+                containDir, duplicate, spaceType, etag, size, existingFileIds, response))
             .onErrorResume(error -> {
-                if (!allowRetry) {
-                    return Mono.error(error);
-                }
                 if (error instanceof Pan123RequestNotSentException) {
+                    if (!allowAnotherAttempt) {
+                        return Mono.error(error);
+                    }
                     // 请求确定未发出，远端没有创建任何文件：无需恢复查询，保留原始
                     // duplicate 参数重试，避免误覆盖目标目录中已有的同名文件
                     log.warn("123 云盘单步上传请求未发出，重试: {}", error.getMessage());
                     return Mono.delay(Duration.ofMillis(300))
                         .then(Mono.defer(() -> singleUploadAttempt(credential, uploadBase,
                             parentFileId, apiFilename, containDir, duplicate, spaceType,
-                            fileSupplier, filePartName, etag, size, false)));
+                            fileSupplier, filePartName, etag, size, existingFileIds, false)));
                 }
-                if (!isSingleUploadUnknownOutcome(error)) {
+                if (!Pan123Client.isUnknownOutcome(error)) {
                     return Mono.error(error);
                 }
                 log.warn("123 云盘单步上传结果未知，尝试通过文件列表恢复或重试: {}",
                     error.getMessage());
-                return recoverSingleUpload(credential, parentFileId, apiFilename, containDir,
-                    spaceType, etag, size, Set.of(), 0)
+                if (existingFileIds.isEmpty()) {
+                    log.warn("无法确认上传前目标目录状态，放弃恢复以避免误用已有文件");
+                    return Mono.error(error);
+                }
+                return recoverSingleUploadWithOverwriteFallback(credential, parentFileId,
+                        apiFilename, containDir, duplicate, spaceType, etag, size,
+                        existingFileIds.get())
                     .onErrorResume(recoverError -> {
                         log.warn("单步上传后恢复查询文件失败: {}", recoverError.getMessage());
                         return Mono.empty();
                     })
-                    .switchIfEmpty(Mono.delay(Duration.ofMillis(300))
-                        // 首次请求可能已在远端创建同名文件，仅响应丢失；重试必须用覆盖，
-                        // 沿用 duplicate=1 或省略参数会被服务端改名为 name(1).ext 造成重复文件
-                        .then(Mono.defer(() -> singleUploadAttempt(credential, uploadBase,
-                            parentFileId, apiFilename, containDir, DUPLICATE_OVERWRITE,
-                            spaceType, fileSupplier, filePartName, etag, size, false))));
+                    .switchIfEmpty(Mono.defer(() -> {
+                        if (!allowAnotherAttempt) {
+                            return Mono.<SingleUploadResult>error(error);
+                        }
+                        return Mono.delay(Duration.ofMillis(300))
+                            // 首次请求可能已在远端创建同名文件，仅响应丢失；重试必须用覆盖，
+                            // 沿用 duplicate=1 或省略参数会被服务端改名为 name(1).ext 造成重复文件
+                            .then(Mono.defer(() -> singleUploadAttempt(credential, uploadBase,
+                                parentFileId, apiFilename, containDir, DUPLICATE_OVERWRITE,
+                                spaceType, fileSupplier, filePartName, etag, size,
+                                existingFileIds, false)));
+                    }));
             });
     }
 
@@ -235,8 +279,10 @@ public class Pan123Service {
                                                                long parentFileId,
                                                                String apiFilename,
                                                                boolean containDir,
+                                                               Long duplicate,
                                                                Integer spaceType, String etag,
                                                                long size,
+                                                               Optional<Set<Long>> existingFileIds,
                                                                Pan123Response response) {
         requireSuccess(response, "上传文件");
         var data = response.data();
@@ -248,27 +294,54 @@ public class Pan123Service {
         // 实测偶发返回 completed=false / fileID=0 但远端文件已创建，通过列表按文件名与大小/MD5 恢复
         log.warn("123 云盘单步上传返回未完成，尝试通过文件列表恢复，filename={}, fileId={}, traceId={}",
             apiFilename, fileId, response.traceId());
-        return recoverSingleUpload(credential, parentFileId, apiFilename, containDir, spaceType,
-            etag, size, Set.of(), 0)
+        if (existingFileIds.isEmpty()) {
+            log.warn("无法确认上传前目标目录状态，放弃恢复以避免误用已有文件");
+            return incompleteSingleUploadError(credential, fileId, response);
+        }
+        return recoverSingleUploadWithOverwriteFallback(credential, parentFileId, apiFilename,
+                containDir, duplicate, spaceType, etag, size, existingFileIds.get())
             .onErrorResume(recoverError -> {
                 log.warn("单步上传后恢复查询文件失败: {}", recoverError.getMessage());
                 return Mono.empty();
             })
-            .switchIfEmpty(Mono.defer(() -> {
-                if (fileId > 0) {
-                    log.warn("未能恢复单步上传文件，回收响应中的 fileId={}", fileId);
-                    return trash(credential, List.of(fileId))
-                        .onErrorResume(error -> {
-                            log.warn("回收未完成的单步上传文件失败，fileId={}: {}", fileId,
-                                error.getMessage());
-                            return Mono.empty();
-                        })
-                        .then(Mono.error(new Pan123ApiException(-1,
-                            "123 云盘单步上传未完成", response.traceId())));
-                }
-                return Mono.error(new Pan123ApiException(-1, "123 云盘单步上传未完成",
-                    response.traceId()));
-            }));
+            .switchIfEmpty(Mono.defer(() -> incompleteSingleUploadError(credential, fileId,
+                response)));
+    }
+
+    private Mono<SingleUploadResult> incompleteSingleUploadError(Pan123Credential credential,
+                                                                 long fileId,
+                                                                 Pan123Response response) {
+        if (fileId > 0) {
+            log.warn("未能恢复单步上传文件，回收响应中的 fileId={}", fileId);
+            return trash(credential, List.of(fileId))
+                .onErrorResume(error -> {
+                    log.warn("回收未完成的单步上传文件失败，fileId={}: {}", fileId,
+                        error.getMessage());
+                    return Mono.empty();
+                })
+                .then(Mono.<SingleUploadResult>error(new Pan123ApiException(-1,
+                    "123 云盘单步上传未完成", response.traceId())));
+        }
+        return Mono.error(new Pan123ApiException(-1, "123 云盘单步上传未完成",
+            response.traceId()));
+    }
+
+    /**
+     * 恢复单步上传文件。覆盖模式（duplicate=2）下 123 云盘可能原地更新并保留原 fileID：
+     * 先排除上传前已有的同名文件，找不到时再允许按大小 + etag 匹配（仅覆盖模式）。
+     */
+    private Mono<SingleUploadResult> recoverSingleUploadWithOverwriteFallback(
+            Pan123Credential credential, long parentFileId, String apiFilename, boolean containDir,
+            Long duplicate, Integer spaceType, String etag, long size,
+            Set<Long> excludedFileIds) {
+        var primary = recoverSingleUpload(credential, parentFileId, apiFilename, containDir,
+            spaceType, etag, size, excludedFileIds, 0);
+        if (duplicate != null && duplicate == DUPLICATE_OVERWRITE
+            && !excludedFileIds.isEmpty()) {
+            return primary.switchIfEmpty(Mono.defer(() -> recoverSingleUpload(credential,
+                parentFileId, apiFilename, containDir, spaceType, etag, size, Set.of(), 0)));
+        }
+        return primary;
     }
 
     /**
@@ -323,9 +396,28 @@ public class Pan123Service {
         var target = parseTargetPath(apiFilename, containDir);
         Mono<Long> folderMono = target.folderSegments().isEmpty()
             ? Mono.just(parentFileId)
-            : findFolderIdByPath(credential, parentFileId, target.folderSegments(), spaceType);
+            : resolveRecoveryFolder(credential, parentFileId, target.folderSegments(), spaceType,
+                0);
         return folderMono.flatMap(folderId -> recoverInFolder(credential, folderId,
             target.filename(), spaceType, etag, size, excludedFileIds, attempt));
+    }
+
+    /**
+     * 新建目录在上传后可能短暂不出现在列表中：目录解析为空时同样按重试间隔重试，
+     * 避免首次解析为空就放弃恢复；解析成功后由 recoverInFolder 复用同一目录 ID。
+     */
+    private Mono<Long> resolveRecoveryFolder(Pan123Credential credential, long parentFileId,
+                                             List<String> segments, Integer spaceType,
+                                             int attempt) {
+        return findFolderIdByPath(credential, parentFileId, segments, spaceType)
+            .switchIfEmpty(Mono.defer(() -> {
+                if (attempt >= MAX_RECOVERY_ATTEMPTS) {
+                    return Mono.empty();
+                }
+                return Mono.delay(Duration.ofMillis(RECOVERY_RETRY_DELAY_MS))
+                    .then(Mono.defer(() -> resolveRecoveryFolder(credential, parentFileId,
+                        segments, spaceType, attempt + 1)));
+            }));
     }
 
     /**
@@ -380,20 +472,6 @@ public class Pan123Service {
     }
 
     /**
-     * 单步上传错误是否属于结果未知：请求可能已到达远端并创建文件，需要先恢复再决定重试。
-     * 请求确定未发出（{@link Pan123RequestNotSentException}）与明确业务拒绝不算未知。
-     */
-    private static boolean isSingleUploadUnknownOutcome(Throwable error) {
-        if (error instanceof Pan123RequestNotSentException) {
-            return false;
-        }
-        if (error instanceof Pan123ApiException apiError) {
-            return apiError.isOutcomeUnknown();
-        }
-        return error instanceof IllegalStateException;
-    }
-
-    /**
      * 期望 etag 非空时要求列表项 etag 完全一致：列表响应缺少 etag 时不能仅凭文件名和大小
      * 认定是本次上传的文件，否则可能把目标目录中已有的同名文件误认为上传结果。
      */
@@ -426,8 +504,8 @@ public class Pan123Service {
             .map(response -> {
                 requireSuccess(response, "创建上传任务");
                 var data = response.data();
-                if (data == null || data.isNull()) {
-                    // HTTP 200 但响应体为空/损坏时，远端可能已创建上传任务或秒传文件，
+                if (data == null || !data.isObject() || !hasUploadTaskInfo(data)) {
+                    // HTTP 200 但响应体为空/损坏/缺少任务字段时，远端可能已创建上传任务或秒传文件，
                     // 标记为结果未知以避免回退单步上传造成重复文件
                     throw new Pan123ApiException(-1, "123 云盘响应缺少上传任务信息",
                         response.traceId(), true);
@@ -445,6 +523,11 @@ public class Pan123Service {
                     servers
                 );
             });
+    }
+
+    private static boolean hasUploadTaskInfo(JsonNode data) {
+        return data.hasNonNull("reuse") || data.hasNonNull("fileID")
+            || data.hasNonNull("preuploadID") || data.hasNonNull("sliceSize");
     }
 
     public Mono<Void> uploadSlice(Pan123Credential credential, String server, String preuploadId,
