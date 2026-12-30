@@ -146,19 +146,19 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                     var apiFilename = FileNameUtils.toApiFilename(logicalPath, containDir);
                     return uploadFile(credential, properties, fileInfo, rootFolderId,
                             apiFilename, containDir, duplicate, finalFileName)
-                        .flatMap(outcome -> service.getDirectLinkUrl(credential,
-                                outcome.fileId(), properties.getDirectLinkMode())
-                            .onErrorResume(error -> {
-                                if (outcome.sharedContent()) {
-                                    // 秒传探测复用的内容可能已存在于账号其他位置，不能按本次新上传回收。
-                                    return Mono.error(error);
-                                }
-                                return service.trash(credential, List.of(outcome.fileId()))
+                        .flatMap(outcome -> {
+                            var directUrlMono = outcome.directUrl() != null
+                                ? Mono.just(outcome.directUrl())
+                                : service.getDirectLinkUrl(credential, outcome.fileId(),
+                                    properties.getDirectLinkMode());
+                            return directUrlMono
+                                .onErrorResume(error -> service.trash(credential,
+                                        List.of(outcome.fileId()))
                                     .onErrorResume(ignored -> Mono.empty())
-                                    .then(Mono.error(error));
-                            })
-                            .map(directUrl -> buildAttachment(finalFileName, logicalPath,
-                                fileInfo.size(), outcome.fileId(), directUrl)));
+                                    .then(Mono.error(error)))
+                                .map(directUrl -> buildAttachment(finalFileName, logicalPath,
+                                    fileInfo.size(), outcome.fileId(), directUrl));
+                        });
                 }))
             .doFinally(signal -> uploadingFile.remove(lockKey, Boolean.TRUE));
     }
@@ -207,18 +207,10 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
         var spaceType = properties.spaceTypeValue();
         if (fileInfo.size() <= properties.singleUploadThresholdBytes()
             && fileInfo.size() <= SINGLE_UPLOAD_HARD_LIMIT) {
-            return service.tryReuse(credential, rootFolderId, apiFilename, containDir, duplicate,
-                    spaceType, fileInfo.sha1(), fileInfo.size())
-                .flatMap(reuse -> {
-                    if (reuse.reused()) {
-                        return Mono.just(new UploadOutcome(reuse.fileId(), true));
-                    }
-                    return service.getUploadDomain(credential)
-                        .flatMap(domain -> service.singleUpload(credential, domain, rootFolderId,
-                            apiFilename, containDir, duplicate, spaceType, fileInfo.path(),
-                            finalFileName, fileInfo.md5(), fileInfo.size()))
-                        .map(result -> new UploadOutcome(result.fileId(), false));
-                });
+            return tryCreateReuse(credential, properties, fileInfo, rootFolderId, apiFilename,
+                    containDir, duplicate, spaceType)
+                .switchIfEmpty(Mono.defer(() -> uploadSingle(credential, fileInfo, rootFolderId,
+                    apiFilename, containDir, duplicate, spaceType, finalFileName)));
         }
         return service.createUpload(credential, rootFolderId, apiFilename, containDir, duplicate,
                 spaceType, fileInfo.md5(), fileInfo.size())
@@ -227,8 +219,8 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                     if (created.fileId() <= 0) {
                         return Mono.error(new IllegalStateException("123 云盘秒传响应缺少 fileID"));
                     }
-                    // 分片秒传返回的是本次新建的独立 fileID，直链失败时可安全回收。
-                    return Mono.just(new UploadOutcome(created.fileId(), false));
+                    // 秒传返回的是本次新建的独立 fileID，直链失败时可安全回收。
+                    return Mono.just(new UploadOutcome(created.fileId(), null));
                 }
                 if (!StringUtils.hasText(created.preuploadId()) || created.sliceSize() <= 0) {
                     return Mono.error(new IllegalStateException("123 云盘上传任务响应缺少分片信息"));
@@ -251,8 +243,51 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                                 created.preuploadId(), signal.totalRetries() + 1,
                                 signal.failure().getMessage()))))
                     .then(service.completeUpload(credential, created.preuploadId()))
-                    .map(result -> new UploadOutcome(result.fileId(), false));
+                    .map(result -> new UploadOutcome(result.fileId(), null));
             });
+    }
+
+    /**
+     * 通过分片创建接口探测秒传：命中时返回目标目录下新建的独立 fileID，可正常获取直链；
+     * 未命中或失败返回空，由调用方回退单步上传。
+     */
+    private Mono<UploadOutcome> tryCreateReuse(Pan123Credential credential,
+                                               Pan123Properties properties,
+                                               FileAnalyze fileInfo, long rootFolderId,
+                                               String apiFilename, boolean containDir,
+                                               Long duplicate, Integer spaceType) {
+        return service.createUpload(credential, rootFolderId, apiFilename, containDir, duplicate,
+                spaceType, fileInfo.md5(), fileInfo.size())
+            .flatMap(created -> {
+                if (!created.reuse() || created.fileId() <= 0) {
+                    return Mono.empty();
+                }
+                return service.getDirectLinkUrl(credential, created.fileId(),
+                        properties.getDirectLinkMode())
+                    .map(directUrl -> new UploadOutcome(created.fileId(), directUrl))
+                    .onErrorResume(error -> {
+                        log.warn("123 云盘秒传创建的文件无法获取直链，回收后回退正常上传，"
+                            + "fileId={}, reason={}", created.fileId(), error.getMessage());
+                        return service.trash(credential, List.of(created.fileId()))
+                            .onErrorResume(ignored -> Mono.empty())
+                            .then(Mono.<UploadOutcome>empty());
+                    });
+            })
+            .onErrorResume(error -> {
+                log.warn("123 云盘秒传探测失败，回退正常上传: {}", error.getMessage());
+                return Mono.empty();
+            });
+    }
+
+    private Mono<UploadOutcome> uploadSingle(Pan123Credential credential, FileAnalyze fileInfo,
+                                             long rootFolderId, String apiFilename,
+                                             boolean containDir, Long duplicate,
+                                             Integer spaceType, String finalFileName) {
+        return service.getUploadDomain(credential)
+            .flatMap(domain -> service.singleUpload(credential, domain, rootFolderId,
+                apiFilename, containDir, duplicate, spaceType, fileInfo.path(),
+                finalFileName, fileInfo.md5(), fileInfo.size()))
+            .map(result -> new UploadOutcome(result.fileId(), null));
     }
 
     static boolean isRetryableSliceError(Throwable throwable) {
@@ -395,21 +430,20 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
         return TEMPLATE_NAME.equals(policy.getSpec().getTemplateName());
     }
 
-    private record FileAnalyze(Path path, long size, String md5, String sha1) {
+    private record FileAnalyze(Path path, long size, String md5) {
     }
 
-    private record UploadOutcome(long fileId, boolean sharedContent) {
+    private record UploadOutcome(long fileId, String directUrl) {
     }
 
     /**
-     * 上传流落地临时文件：同一遍流中计数、限制大小并计算 MD5 与 SHA1。
+     * 上传流落地临时文件：同一遍流中计数、限制大小并计算 MD5。
      */
     private static final class TempUploadFile {
 
         private final Path path;
         private final OutputStream out;
         private final MessageDigest md5Digest;
-        private final MessageDigest sha1Digest;
         private final byte[] buffer = new byte[8192];
         private final long maxBytes;
         private final long maxSizeMb;
@@ -420,7 +454,6 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
             this.path = Files.createTempFile("halo-pan123-", ".upload");
             this.out = new BufferedOutputStream(Files.newOutputStream(path));
             this.md5Digest = createDigest("MD5");
-            this.sha1Digest = createDigest("SHA-1");
             this.maxBytes = maxBytes;
             this.maxSizeMb = maxSizeMb;
         }
@@ -445,7 +478,6 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                     int chunk = Math.min(remaining, buffer.length);
                     dataBuffer.read(buffer, 0, chunk);
                     md5Digest.update(buffer, 0, chunk);
-                    sha1Digest.update(buffer, 0, chunk);
                     out.write(buffer, 0, chunk);
                     remaining -= chunk;
                 }
@@ -465,8 +497,7 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
             }
             closeQuietly();
             return new FileAnalyze(path, size,
-                HexFormat.of().formatHex(md5Digest.digest()),
-                HexFormat.of().formatHex(sha1Digest.digest()));
+                HexFormat.of().formatHex(md5Digest.digest()));
         }
 
         Mono<Void> cleanup() {

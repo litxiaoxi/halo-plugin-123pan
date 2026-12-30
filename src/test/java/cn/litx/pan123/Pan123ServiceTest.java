@@ -449,60 +449,6 @@ class Pan123ServiceTest {
         assertTrue(client.requests.isEmpty());
     }
 
-    // ---------------------------------------------------------------- reuse probe
-
-    @Test
-    void tryReuseSendsSha1AndParsesHit() {
-        client.handler = request -> Mono.just(ok("{\"reuse\":true,\"fileID\":456}"));
-
-        var result = service.tryReuse(CREDENTIAL, 20L, "/dir/small.bin", true, 2L, 3,
-            "sha1-value", 5000L).block();
-
-        assertNotNull(result);
-        assertTrue(result.reused());
-        assertEquals(456L, result.fileId());
-        var request = client.requests.getFirst();
-        assertEquals("POST_JSON", request.kind());
-        assertEquals("/upload/v2/file/sha1_reuse", request.path());
-        var body = (Map<?, ?>) request.body();
-        assertEquals(20L, body.get("parentFileID"));
-        assertEquals("/dir/small.bin", body.get("filename"));
-        assertEquals("sha1-value", body.get("sha1"));
-        assertEquals(5000L, body.get("size"));
-        assertEquals(2L, body.get("duplicate"));
-        assertEquals(true, body.get("containDir"));
-        assertEquals(3, body.get("spaceType"));
-    }
-
-    @Test
-    void tryReuseTreatsMissAndApiFailureAsMiss() {
-        client.handler = request -> Mono.just(ok("{\"reuse\":false,\"fileID\":0}"));
-        var miss = service.tryReuse(CREDENTIAL, 20L, "small.bin", false, null, null,
-            "sha1", 10L).block();
-        assertNotNull(miss);
-        assertFalse(miss.reused());
-        assertEquals(0L, miss.fileId());
-
-        client.handler = request -> Mono.just(error(40001, "unsupported"));
-        var failed = service.tryReuse(CREDENTIAL, 20L, "small.bin", false, null, null,
-            "sha1", 10L).block();
-        assertNotNull(failed);
-        assertFalse(failed.reused());
-        assertEquals(2, client.requests.size());
-    }
-
-    @Test
-    void tryReuseTreatsNetworkFailureAsMiss() {
-        client.handler = request -> Mono.error(new IllegalStateException("connection reset"));
-
-        var result = service.tryReuse(CREDENTIAL, 20L, "small.bin", false, null, null,
-            "sha1", 10L).block();
-
-        assertNotNull(result);
-        assertFalse(result.reused());
-        assertEquals(1, client.requests.size());
-    }
-
     // ---------------------------------------------------------------- multipart upload
 
     @Test

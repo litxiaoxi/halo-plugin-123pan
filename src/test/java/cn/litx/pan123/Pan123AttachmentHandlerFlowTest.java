@@ -111,14 +111,15 @@ class Pan123AttachmentHandlerFlowTest {
         when(resolver.resolve(any())).thenReturn(Mono.just(CREDENTIAL));
     }
 
-    private void stubReuseMiss() {
-        when(service.tryReuse(eq(CREDENTIAL), anyLong(), anyString(), anyBoolean(), any(), any(),
-            anyString(), anyLong()))
-            .thenReturn(Mono.just(new Pan123Service.ReuseResult(false, 0L)));
+    private void stubCreateReuseMiss() {
+        when(service.createUpload(eq(CREDENTIAL), anyLong(), anyString(), anyBoolean(), any(),
+            any(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(false, 0L, "pre-miss",
+                16_777_216L, List.of("https://openapi-upload.123242.com"))));
     }
 
     private void stubSingleUploadSuccess(long fileId) {
-        stubReuseMiss();
+        stubCreateReuseMiss();
         when(service.getUploadDomain(CREDENTIAL))
             .thenReturn(Mono.just("https://openapi-upload.123242.com"));
         when(service.singleUpload(eq(CREDENTIAL), anyString(), anyLong(), anyString(),
@@ -152,9 +153,10 @@ class Pan123AttachmentHandlerFlowTest {
             {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
              "duplicateFilenameHandling":"overwrite"}
             """;
-        when(service.tryReuse(CREDENTIAL, 10L, "photo.png", false, 2L, null,
-            "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d", 5L))
-            .thenReturn(Mono.just(new Pan123Service.ReuseResult(true, 900L)));
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 900L, "", 0L,
+                List.of())));
         when(service.getDirectLinkUrl(CREDENTIAL, 900L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
 
@@ -169,23 +171,94 @@ class Pan123AttachmentHandlerFlowTest {
     }
 
     @Test
-    void reusedFileIsNotTrashedWhenDirectLinkFails() {
+    void createReuseWithoutDirectLinkTrashesAndFallsBackToSingleUpload() {
         stubCredential();
         var content = "hello".getBytes(StandardCharsets.UTF_8);
         var config = """
             {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
              "duplicateFilenameHandling":"overwrite"}
             """;
-        when(service.tryReuse(CREDENTIAL, 10L, "photo.png", false, 2L, null,
-            "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d", 5L))
-            .thenReturn(Mono.just(new Pan123Service.ReuseResult(true, 901L)));
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 901L, "", 0L,
+                List.of())));
         when(service.getDirectLinkUrl(CREDENTIAL, 901L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.error(new Pan123ApiException(400, "该文件并未开启直链空间", null)));
+        when(service.trash(CREDENTIAL, List.of(901L))).thenReturn(Mono.empty());
+        when(service.getUploadDomain(CREDENTIAL))
+            .thenReturn(Mono.just("https://openapi-upload.123242.com"));
+        when(service.singleUpload(eq(CREDENTIAL), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(902L, true)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 902L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+
+        var attachment = handler.upload(uploadContext("photo.png", content, config)).block();
+
+        assertNotNull(attachment);
+        assertEquals("902", attachment.getMetadata().getAnnotations()
+            .get(Pan123AttachmentHandler.ANNO_FILE_ID));
+        assertEquals(DIRECT_URL, attachment.getStatus().getPermalink());
+        // 秒传创建的是目标目录下的独立 fileID，直链失败时应回收
+        verify(service).trash(CREDENTIAL, List.of(901L));
+        verify(service, never()).trash(CREDENTIAL, List.of(902L));
+    }
+
+    @Test
+    void createReuseAndFallbackSingleUploadAreBothTrashedWhenDirectLinkFails() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 901L, "", 0L,
+                List.of())));
+        when(service.getDirectLinkUrl(CREDENTIAL, 901L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.error(new Pan123ApiException(400, "该文件并未开启直链空间", null)));
+        when(service.trash(CREDENTIAL, List.of(901L))).thenReturn(Mono.empty());
+        when(service.getUploadDomain(CREDENTIAL))
+            .thenReturn(Mono.just("https://openapi-upload.123242.com"));
+        when(service.singleUpload(eq(CREDENTIAL), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(902L, true)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 902L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.error(new Pan123ApiException(5100, "no link", null)));
+        when(service.trash(CREDENTIAL, List.of(902L))).thenReturn(Mono.empty());
 
         assertThrows(ServerWebInputException.class,
             () -> handler.upload(uploadContext("photo.png", content, config)).block());
 
-        verify(service, never()).trash(any(), anyList());
+        verify(service).trash(CREDENTIAL, List.of(901L));
+        verify(service).trash(CREDENTIAL, List.of(902L));
+    }
+
+    @Test
+    void createReuseProbeFailureFallsBackToSingleUpload() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(eq(CREDENTIAL), anyLong(), anyString(), anyBoolean(), any(),
+            any(), anyString(), anyLong()))
+            .thenReturn(Mono.error(new Pan123ApiException(500, "temporary", null)));
+        when(service.getUploadDomain(CREDENTIAL))
+            .thenReturn(Mono.just("https://openapi-upload.123242.com"));
+        when(service.singleUpload(eq(CREDENTIAL), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(902L, true)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 902L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+
+        var attachment = handler.upload(uploadContext("photo.png", content, config)).block();
+
+        assertNotNull(attachment);
+        assertEquals("902", attachment.getMetadata().getAnnotations()
+            .get(Pan123AttachmentHandler.ANNO_FILE_ID));
     }
 
     @Test
@@ -396,7 +469,7 @@ class Pan123AttachmentHandlerFlowTest {
             }));
         when(service.findFileInFolder(eq(CREDENTIAL), eq(10L), anyString(), isNull()))
             .thenReturn(Mono.empty());
-        stubReuseMiss();
+        stubCreateReuseMiss();
         when(service.getUploadDomain(CREDENTIAL))
             .thenReturn(Mono.just("https://openapi-upload.123242.com"));
         when(service.singleUpload(eq(CREDENTIAL), anyString(), anyLong(), anyString(),

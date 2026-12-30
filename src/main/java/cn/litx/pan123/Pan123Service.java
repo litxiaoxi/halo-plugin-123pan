@@ -125,53 +125,6 @@ public class Pan123Service {
 
     // ---------------------------------------------------------------- upload
 
-    /**
-     * 上传前按 SHA1 探测秒传。未命中或探测失败都返回未命中，由调用方继续正常上传。
-     * 秒传只发生在 Halo 服务端到 123 云盘这一段：浏览器上传到 Halo 的文件流仍会完整落地后
-     * 才能计算 SHA1，无法跳过浏览器到 Halo 的传输。
-     */
-    public Mono<ReuseResult> tryReuse(Pan123Credential credential, long parentFileId,
-                                      String apiFilename, boolean containDir, Long duplicate,
-                                      Integer spaceType, String sha1, long size) {
-        var body = new LinkedHashMap<String, Object>();
-        body.put("parentFileID", parentFileId);
-        body.put("filename", apiFilename);
-        body.put("sha1", sha1);
-        body.put("size", size);
-        if (duplicate != null) {
-            body.put("duplicate", duplicate);
-        }
-        if (containDir) {
-            body.put("containDir", true);
-        }
-        if (spaceType != null) {
-            body.put("spaceType", spaceType);
-        }
-        return execute(credential,
-            token -> client.postJson("/upload/v2/file/sha1_reuse", token, body))
-            .map(response -> {
-                if (!response.success()) {
-                    log.warn("123 云盘秒传探测未成功，回退正常上传，code={}, traceId={}",
-                        response.code(), response.traceId());
-                    return ReuseResult.MISS;
-                }
-                var data = response.data();
-                long fileId = data == null ? 0L : data.path("fileID").asLong(0L);
-                boolean reuse = data != null && data.path("reuse").asBoolean(false);
-                return reuse && fileId > 0 ? new ReuseResult(true, fileId) : ReuseResult.MISS;
-            })
-            .onErrorResume(error -> {
-                if (error instanceof Pan123ApiException apiError) {
-                    log.warn("123 云盘秒传探测失败，回退正常上传，code={}, traceId={}",
-                        apiError.getCode(), apiError.getTraceId());
-                } else {
-                    log.warn("123 云盘秒传探测失败，回退正常上传: {}",
-                        error.getClass().getSimpleName());
-                }
-                return Mono.just(ReuseResult.MISS);
-            });
-    }
-
     public Mono<SingleUploadResult> singleUpload(Pan123Credential credential, String uploadBase,
                                                  long parentFileId, String apiFilename,
                                                  boolean containDir, Long duplicate,
@@ -615,10 +568,6 @@ public class Pan123Service {
     }
 
     public record FileListResult(long lastFileId, List<FileItem> fileList) {
-    }
-
-    public record ReuseResult(boolean reused, long fileId) {
-        static final ReuseResult MISS = new ReuseResult(false, 0L);
     }
 
     public record SingleUploadResult(long fileId, boolean completed) {
