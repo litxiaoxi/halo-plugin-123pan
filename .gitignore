@@ -12,3 +12,4 @@ out/
 .env
 .env.*
 *.local
+bin/
