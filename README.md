@@ -55,7 +55,7 @@
 ./gradlew build
 ```
 
-构建产物：`build/libs/plugin-123pan-1.0.1.jar`，可在 Halo 后台「插件 → 安装」中上传安装。
+构建产物：`build/libs/plugin-123pan-1.0.2.jar`，可在 Halo 后台「插件 → 安装」中上传安装。
 
 开发模式（Halo DevTools）可参考 `./gradlew tasks` 中的 `halo` 相关任务，或在 Halo 配置中启用 `plugin.runtime-mode: development` 指向本项目目录。
 
