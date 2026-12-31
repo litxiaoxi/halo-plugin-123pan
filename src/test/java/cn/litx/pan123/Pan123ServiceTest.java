@@ -177,12 +177,27 @@ class Pan123ServiceTest {
     }
 
     @Test
-    void tokenFetchConnectionFailureIsNotClassifiedAsRequestNotSent() {
-        client.tokenHandler = credential -> Mono.error(new Pan123RequestNotSentException(
-            "refused", new java.net.ConnectException("refused")));
+    void tokenFetchConnectionFailureIsNotClassifiedAsRequestNotSentOrUnknownOutcome() {
+        client.tokenHandler = credential -> Mono.error(
+            new org.springframework.web.reactive.function.client.WebClientRequestException(
+                new java.net.ConnectException("refused"),
+                org.springframework.http.HttpMethod.POST,
+                java.net.URI.create("https://open-api.123pan.com/api/v1/access_token"),
+                new org.springframework.http.HttpHeaders()));
         var exception = assertThrows(IllegalStateException.class,
             () -> service.listFiles(CREDENTIAL, 0, 10, null, null).block());
         assertFalse(exception instanceof Pan123RequestNotSentException);
+        assertFalse(Pan123Client.isUnknownOutcome(exception));
+    }
+
+    @Test
+    void tokenFetchTimeoutIsNotClassifiedAsUnknownOutcome() {
+        client.tokenHandler = credential -> Mono.error(
+            new java.util.concurrent.TimeoutException("token timeout"));
+        var exception = assertThrows(IllegalStateException.class,
+            () -> service.listFiles(CREDENTIAL, 0, 10, null, null).block());
+        assertFalse(exception instanceof Pan123RequestNotSentException);
+        assertFalse(Pan123Client.isUnknownOutcome(exception));
     }
 
     // ---------------------------------------------------------------- upload domain
@@ -337,10 +352,11 @@ class Pan123ServiceTest {
                 return Mono.error(new AssertionError("unexpected " + request.path()));
             };
             var result = service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, null,
-                null, temp, "x.txt", "md5", 1).block();
+                null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block();
             assertNotNull(result);
             assertEquals(4242L, result.fileId());
             assertTrue(result.completed());
+            assertFalse(result.preExisting());
             assertEquals(2, client.requests.size());
         } finally {
             Files.deleteIfExists(temp);
@@ -378,7 +394,7 @@ class Pan123ServiceTest {
                 return Mono.error(new AssertionError("unexpected " + request));
             };
             var result = service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "/dir/x.txt", true,
-                null, null, temp, "x.txt", "md5", content.length).block();
+                null, null, temp, "x.txt", "md5", content.length, Optional.of(Set.of())).block();
             assertNotNull(result);
             assertEquals(4243L, result.fileId());
             assertEquals(3, client.requests.size());
@@ -405,7 +421,7 @@ class Pan123ServiceTest {
             };
             var exception = assertThrows(Pan123ApiException.class,
                 () -> service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, null,
-                    null, temp, "x.txt", "expected-md5", 1).block());
+                    null, temp, "x.txt", "expected-md5", 1, Optional.of(Set.of())).block());
             assertTrue(exception.getMessage().contains("未完成"), exception.getMessage());
         } finally {
             Files.deleteIfExists(temp);
@@ -420,8 +436,8 @@ class Pan123ServiceTest {
                "trashed":0,"parentFileId":10}
             ]}
             """));
-        var recovered = service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false,
-            null, "expected", 5).block();
+        var recovered = service.recoverUploadedFile(CREDENTIAL, 10L, "photo.png", false,
+            null, "expected", 5, Set.of(), null).block();
         assertEquals(null, recovered);
     }
 
@@ -435,9 +451,11 @@ class Pan123ServiceTest {
                "trashed":0,"parentFileId":10}
             ]}
             """));
-        var recovered = service.recoverUploadedFileId(CREDENTIAL, 10L, "photo.png", false,
-            null, "expected", 5, Set.of(123L)).block();
-        assertEquals(456L, recovered);
+        var recovered = service.recoverUploadedFile(CREDENTIAL, 10L, "photo.png", false,
+            null, "expected", 5, Set.of(123L), null).block();
+        assertNotNull(recovered);
+        assertEquals(456L, recovered.fileId());
+        assertFalse(recovered.preExisting());
     }
 
     @Test
@@ -487,6 +505,8 @@ class Pan123ServiceTest {
                 null, temp, "x.txt", "md5", 1, Optional.of(Set.of(123L))).block();
             assertNotNull(result);
             assertEquals(123L, result.fileId());
+            assertTrue(result.preExisting());
+            assertEquals(2, client.requests.size());
         } finally {
             Files.deleteIfExists(temp);
         }
@@ -521,7 +541,7 @@ class Pan123ServiceTest {
                     """));
             };
             var result = service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "/dir/x.txt", true,
-                null, null, temp, "x.txt", "md5", 1).block();
+                null, null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block();
             assertNotNull(result);
             assertEquals(4245L, result.fileId());
             assertEquals(2, rootLookups.get());
@@ -543,7 +563,7 @@ class Pan123ServiceTest {
                         return Mono.error(new Pan123RequestNotSentException("refused",
                             new java.net.ConnectException("refused")));
                     }
-                    return Mono.error(new IllegalStateException("response lost"));
+                    return Mono.error(new Pan123OutcomeUnknownException("response lost", null));
                 }
                 if (request.path().equals("/api/v2/file/list")) {
                     return Mono.just(ok("""
@@ -556,7 +576,7 @@ class Pan123ServiceTest {
                 return Mono.error(new AssertionError("unexpected " + request.path()));
             };
             var result = service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, 1L,
-                null, temp, "x.txt", "md5", 1).block();
+                null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block();
             assertNotNull(result);
             assertEquals(4246L, result.fileId());
             assertEquals(2, uploadAttempts[0]);
@@ -583,6 +603,68 @@ class Pan123ServiceTest {
     }
 
     @Test
+    void findExistingUploadFileIdsIsEmptyWhenTargetFolderNotResolved() {
+        client.handler = request -> Mono.just(ok("{\"lastFileId\":-1,\"fileList\":[]}"));
+        var ids = service.findExistingUploadFileIds(CREDENTIAL, 10L, "/missing/photo.png", true,
+            null).block();
+        assertEquals(null, ids);
+    }
+
+    @Test
+    void recoverUploadedFileOverwriteMatchesPreExistingFileInSingleListing() {
+        client.handler = request -> Mono.just(ok("""
+            {"lastFileId":-1,"fileList":[
+              {"fileId":123,"filename":"photo.png","type":0,"size":5,"etag":"md5",
+               "trashed":0,"parentFileId":10}
+            ]}
+            """));
+        var recovered = service.recoverUploadedFile(CREDENTIAL, 10L, "photo.png", false, null,
+            "md5", 5, Set.of(123L), Pan123Service.DUPLICATE_OVERWRITE).block();
+        assertNotNull(recovered);
+        assertEquals(123L, recovered.fileId());
+        assertTrue(recovered.preExisting());
+        assertEquals(1, client.requests.size());
+    }
+
+    @Test
+    void recoverUploadedFilePrefersNewlyCreatedOverPreExistingFile() {
+        client.handler = request -> Mono.just(ok("""
+            {"lastFileId":-1,"fileList":[
+              {"fileId":123,"filename":"photo.png","type":0,"size":5,"etag":"md5",
+               "trashed":0,"parentFileId":10},
+              {"fileId":456,"filename":"photo.png","type":0,"size":5,"etag":"md5",
+               "trashed":0,"parentFileId":10}
+            ]}
+            """));
+        var recovered = service.recoverUploadedFile(CREDENTIAL, 10L, "photo.png", false, null,
+            "md5", 5, Set.of(123L), Pan123Service.DUPLICATE_OVERWRITE).block();
+        assertNotNull(recovered);
+        assertEquals(456L, recovered.fileId());
+        assertFalse(recovered.preExisting());
+    }
+
+    @Test
+    void singleUploadConvenienceOverloadDoesNotRecoverWithoutSnapshot() throws Exception {
+        var temp = Files.createTempFile("pan123-service-test-", ".txt");
+        try {
+            Files.writeString(temp, "x");
+            client.handler = request -> {
+                if (request.path().contains("single/create")) {
+                    return Mono.just(ok("{\"fileID\":0,\"completed\":false}"));
+                }
+                return Mono.error(new AssertionError("unexpected " + request.path()));
+            };
+            var exception = assertThrows(Pan123ApiException.class,
+                () -> service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, null,
+                    null, temp, "x.txt", "md5", 1).block());
+            assertTrue(exception.getMessage().contains("未完成"), exception.getMessage());
+            assertEquals(1, client.requests.size());
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    @Test
     void recoveryResolvesFolderOnceAcrossRetries() {
         var parentCalls = new ConcurrentHashMap<String, AtomicInteger>();
         client.handler = request -> {
@@ -598,8 +680,8 @@ class Pan123ServiceTest {
             }
             return Mono.just(ok("{\"lastFileId\":-1,\"fileList\":[]}"));
         };
-        var recovered = service.recoverUploadedFileId(CREDENTIAL, 10L, "/dir/x.txt", true, null,
-            "md5", 5).block();
+        var recovered = service.recoverUploadedFile(CREDENTIAL, 10L, "/dir/x.txt", true, null,
+            "md5", 5, Set.of(), null).block();
         assertEquals(null, recovered);
         assertEquals(1, parentCalls.get("10").get());
         assertEquals(5, parentCalls.get("20").get());
@@ -660,7 +742,7 @@ class Pan123ServiceTest {
                 return Mono.error(new AssertionError("unexpected " + request.path()));
             };
             var result = service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, 1L,
-                null, temp, "x.txt", "md5", 1).block();
+                null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block();
             assertNotNull(result);
             assertEquals(4244L, result.fileId());
             // 结果未知时先恢复，恢复成功不再重试上传
@@ -686,7 +768,7 @@ class Pan123ServiceTest {
             };
             var exception = assertThrows(Pan123ApiException.class,
                 () -> service.singleUpload(CREDENTIAL, UPLOAD_BASE, 0L, "x.txt", false, null,
-                    null, temp, "x.txt", "md5", 1).block());
+                    null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block());
             assertTrue(exception.getMessage().contains("未完成"), exception.getMessage());
             var last = client.requests.getLast();
             assertEquals("/api/v1/file/trash", last.path());
@@ -709,7 +791,7 @@ class Pan123ServiceTest {
             };
             var exception = assertThrows(Pan123ApiException.class,
                 () -> service.singleUpload(CREDENTIAL, UPLOAD_BASE, 0L, "x.txt", false, null,
-                    null, temp, "x.txt", "md5", 1).block());
+                    null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block());
             assertTrue(exception.getMessage().contains("未完成"), exception.getMessage());
             assertTrue(client.requests.stream()
                 .noneMatch(request -> "/api/v1/file/trash".equals(request.path())));
@@ -728,17 +810,18 @@ class Pan123ServiceTest {
                 if (request.path().contains("single/create")) {
                     uploadAttempts[0]++;
                     if (uploadAttempts[0] == 1) {
-                        return Mono.error(new IllegalStateException("connection closed"));
+                        return Mono.error(
+                            new Pan123OutcomeUnknownException("connection closed", null));
                     }
                     return Mono.just(ok("{\"fileID\":77,\"completed\":true}"));
                 }
                 if (request.path().equals("/api/v2/file/list")) {
-                    return Mono.error(new IllegalStateException("still down"));
+                    return Mono.error(new Pan123OutcomeUnknownException("still down", null));
                 }
                 return Mono.error(new AssertionError("unexpected " + request.path()));
             };
             var result = service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, 1L,
-                null, temp, "x.txt", "md5", 1).block();
+                null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block();
             assertNotNull(result);
             assertEquals(77L, result.fileId());
             assertEquals(2, uploadAttempts[0]);
@@ -899,7 +982,7 @@ class Pan123ServiceTest {
         client.handler = request -> {
             attempt[0]++;
             if (attempt[0] == 1) {
-                return Mono.error(new IllegalStateException("connection timeout"));
+                return Mono.error(new Pan123OutcomeUnknownException("connection timeout", null));
             }
             return Mono.just(ok("{\"completed\":true,\"fileID\":556}"));
         };
@@ -918,6 +1001,44 @@ class Pan123ServiceTest {
         var exception = assertThrows(Pan123ApiException.class,
             () -> service.completeUpload(CREDENTIAL, "pre-1").block());
         assertTrue(exception.getMessage().contains("完成上传失败"), exception.getMessage());
+    }
+
+    @Test
+    void completeUploadRetriesAfterGatewayOutcomeUnknownError() {
+        var attempt = new int[] {0};
+        client.handler = request -> {
+            attempt[0]++;
+            if (attempt[0] == 1) {
+                return Mono.error(new Pan123ApiException(-1, "HTTP 504", "trace-504", true));
+            }
+            return Mono.just(ok("{\"completed\":true,\"fileID\":557}"));
+        };
+
+        var result = service.completeUpload(CREDENTIAL, "pre-1").block();
+
+        assertNotNull(result);
+        assertTrue(result.completed());
+        assertEquals(557L, result.fileId());
+        assertEquals(2, client.requests.size());
+    }
+
+    @Test
+    void completeUploadRetriesAfterGatewayTimeoutStatus() {
+        var attempt = new int[] {0};
+        client.handler = request -> {
+            attempt[0]++;
+            if (attempt[0] == 1) {
+                return Mono.just(new Pan123Response(-1, "upstream timeout", null, "trace-408",
+                    true));
+            }
+            return Mono.just(ok("{\"completed\":true,\"fileID\":558}"));
+        };
+
+        var result = service.completeUpload(CREDENTIAL, "pre-1").block();
+
+        assertNotNull(result);
+        assertEquals(558L, result.fileId());
+        assertEquals(2, client.requests.size());
     }
 
     // ---------------------------------------------------------------- direct link

@@ -29,7 +29,6 @@ final class Pan123UploadPipeline {
     private static final int MAX_SLICE_RETRIES = 3;
     private static final Duration SLICE_RETRY_MIN_BACKOFF = Duration.ofMillis(500);
     private static final long MAX_SLICE_SIZE = 1024L * 1024 * 1024;
-    private static final long DUPLICATE_OVERWRITE = 2L;
 
     private Pan123UploadPipeline() {
     }
@@ -48,9 +47,11 @@ final class Pan123UploadPipeline {
 
         byte[] readSlice(long sliceSize, int index) throws IOException;
 
-        Mono<Long> uploadSingle(Pan123Service service, Pan123Credential credential,
-                                String uploadBase, Target target, String md5, long size,
-                                Optional<Set<Long>> existingFiles);
+        Mono<Pan123Service.UploadedFile> uploadSingle(Pan123Service service,
+                                                      Pan123Credential credential,
+                                                      String uploadBase, Target target,
+                                                      String md5, long size,
+                                                      Optional<Set<Long>> existingFiles);
     }
 
     static Content fileContent(Path path) {
@@ -66,16 +67,18 @@ final class Pan123UploadPipeline {
      * 调用方在已知最终文件名无同名文件时传 {@code Optional.of(Set.of())}（避免重复列举目录）；
      * 覆盖模式等无法预先确定时传 {@link #snapshotExistingFiles} 的查询结果。
      */
-    static Mono<Long> upload(Pan123Service service, Pan123Credential credential, Target target,
-                             Content content, String md5, long size, boolean smallFile,
-                             Optional<Set<Long>> existingFiles) {
+    static Mono<Pan123Service.UploadedFile> upload(Pan123Service service,
+                                                   Pan123Credential credential, Target target,
+                                                   Content content, String md5, long size,
+                                                   boolean smallFile,
+                                                   Optional<Set<Long>> existingFiles) {
         return createUploadOrEmpty(service, credential, target, md5, size, smallFile, existingFiles)
             .flatMap(created -> completeCreatedUpload(service, credential, content, created,
                 smallFile, size, target, md5, existingFiles))
             .switchIfEmpty(Mono.defer(() -> {
                 // 单步上传回退只允许小文件，在此统一兜底，避免任何上游分支遗漏 smallFile 判断
                 if (!smallFile) {
-                    return Mono.error(new IllegalStateException(
+                    return Mono.<Pan123Service.UploadedFile>error(new IllegalStateException(
                         "123 云盘上传任务响应缺少必要信息"));
                 }
                 return uploadSingle(service, credential, content, target, md5, size,
@@ -104,9 +107,10 @@ final class Pan123UploadPipeline {
     /**
      * 创建上传任务；返回空表示小文件可安全回退单步上传。
      *
-     * <p>请求结果未知（超时、连接中断、网关 4xx/5xx 空响应、5xx/408 JSON 响应、2xx 响应体损坏）
-     * 意味着远端可能已创建文件或秒传命中，不能直接重传，先按目标目录 + 文件名 + 大小 + etag
-     * 从文件列表恢复（排除上传前已存在的同名文件）；恢复不到才报错。只有 123 云盘明确返回
+     * <p>请求结果未知（超时、连接中断、网关 5xx/408 空响应或非 JSON 响应、5xx/408 JSON 响应、
+     * 2xx 响应体损坏）意味着远端可能已创建文件或秒传命中，不能直接重传，先按目标目录 +
+     * 文件名 + 大小 + etag 从文件列表恢复（排除上传前已存在的同名文件，覆盖模式允许命中
+     * 原地更新的已有文件并标记 preExisting）；恢复不到才报错。只有 123 云盘明确返回
      * 业务错误或请求确定未发出时，小文件才回退单步上传。
      */
     private static Mono<Pan123Service.CreateUploadResult> createUploadOrEmpty(
@@ -126,8 +130,9 @@ final class Pan123UploadPipeline {
                     return recoverExistingFile(service, credential, target, md5, size,
                             existingFiles.get())
                         // 恢复的文件不是秒传命中，标记 recovered=true，直接作为上传结果
-                        .map(fileId -> new Pan123Service.CreateUploadResult(false, fileId, "",
-                            0L, List.of(), true))
+                        .map(recovered -> new Pan123Service.CreateUploadResult(false,
+                            recovered.fileId(), "", 0L, List.of(), true,
+                            recovered.preExisting()))
                         .onErrorResume(recoverError -> {
                             log.warn("恢复创建上传任务结果失败: {}",
                                 Pan123Service.describeError(recoverError));
@@ -145,23 +150,15 @@ final class Pan123UploadPipeline {
     }
 
     /**
-     * 按文件列表恢复上传结果。覆盖模式（duplicate=2）下 123 云盘可能原地更新并保留原 fileID：
-     * 先排除上传前已有的同名文件，找不到时允许按大小 + etag 匹配覆盖后的原有文件。
+     * 按文件列表恢复上传结果，恢复策略（排除上传前已有文件、覆盖模式原地更新兜底）统一由
+     * {@link Pan123Service#recoverUploadedFile} 实现。
      */
-    private static Mono<Long> recoverExistingFile(Pan123Service service,
-                                                  Pan123Credential credential, Target target,
-                                                  String md5, long size,
-                                                  Set<Long> excludedFileIds) {
-        var primary = service.recoverUploadedFileId(credential, target.rootFolderId(),
+    private static Mono<Pan123Service.UploadedFile> recoverExistingFile(
+            Pan123Service service, Pan123Credential credential, Target target, String md5,
+            long size, Set<Long> excludedFileIds) {
+        return service.recoverUploadedFile(credential, target.rootFolderId(),
             target.apiFilename(), target.containDir(), target.spaceType(), md5, size,
-            excludedFileIds);
-        if (target.duplicate() != null && target.duplicate() == DUPLICATE_OVERWRITE
-            && !excludedFileIds.isEmpty()) {
-            return primary.switchIfEmpty(Mono.defer(() -> service.recoverUploadedFileId(
-                credential, target.rootFolderId(), target.apiFilename(), target.containDir(),
-                target.spaceType(), md5, size, Set.of())));
-        }
-        return primary;
+            excludedFileIds, target.duplicate());
     }
 
     /**
@@ -182,24 +179,22 @@ final class Pan123UploadPipeline {
         return false;
     }
 
-    private static Mono<Long> completeCreatedUpload(Pan123Service service,
-                                                    Pan123Credential credential,
-                                                    Content content,
-                                                    Pan123Service.CreateUploadResult created,
-                                                    boolean smallFile, long size,
-                                                    Target target, String md5,
-                                                    Optional<Set<Long>> existingFiles) {
+    private static Mono<Pan123Service.UploadedFile> completeCreatedUpload(
+            Pan123Service service, Pan123Credential credential, Content content,
+            Pan123Service.CreateUploadResult created, boolean smallFile, long size,
+            Target target, String md5, Optional<Set<Long>> existingFiles) {
         // 按文件列表恢复得到的目标文件，直接作为上传结果
         if (created.recovered()) {
             if (created.fileId() > 0) {
-                return Mono.just(created.fileId());
+                return Mono.just(new Pan123Service.UploadedFile(created.fileId(),
+                    created.preExisting()));
             }
             return Mono.error(new IllegalStateException("恢复上传文件失败: 缺少 fileID"));
         }
         if (created.reuse()) {
             if (created.fileId() > 0) {
                 // 秒传得到的是目标目录下的独立 fileID，直链失败时可安全回收。
-                return Mono.just(created.fileId());
+                return Mono.just(new Pan123Service.UploadedFile(created.fileId(), false));
             }
             // 秒传命中但响应缺少 fileID：服务端可能已创建独立文件，只能恢复，不能回退
             // 单步上传重复上传整份内容
@@ -228,21 +223,22 @@ final class Pan123UploadPipeline {
             return Mono.error(new IllegalStateException("123 云盘上传任务响应分片参数不合法"));
         }
         int totalSlices = (int) totalSlicesLong;
-        return resolveUploadServer(service, credential, created)
-            .flatMap(server -> Flux.range(1, totalSlices)
-                .concatMap(sliceNo -> Mono.fromCallable(
-                        () -> content.readSlice(sliceSize, sliceNo - 1))
-                    .subscribeOn(Schedulers.boundedElastic())
-                    .flatMap(bytes -> service.uploadSlice(credential, server,
-                        created.preuploadId(), sliceNo, bytes))
-                    .retryWhen(Retry.backoff(MAX_SLICE_RETRIES, SLICE_RETRY_MIN_BACKOFF)
-                        .filter(Pan123UploadPipeline::isRetryableSliceError)
-                        .doBeforeRetry(signal -> log.warn(
-                            "Retrying slice {} of preupload {} (retry {}): {}", sliceNo,
-                            created.preuploadId(), signal.totalRetries() + 1,
-                            Pan123Service.describeError(signal.failure())))))
-                .then(service.completeUpload(credential, created.preuploadId()))
-                .map(Pan123Service.CompleteUploadResult::fileId));
+        Mono<Pan123Service.CompleteUploadResult> completed =
+            resolveUploadServer(service, credential, created)
+                .flatMap(server -> Flux.range(1, totalSlices)
+                    .concatMap(sliceNo -> Mono.fromCallable(
+                            () -> content.readSlice(sliceSize, sliceNo - 1))
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .flatMap(bytes -> service.uploadSlice(credential, server,
+                            created.preuploadId(), sliceNo, bytes))
+                        .retryWhen(Retry.backoff(MAX_SLICE_RETRIES, SLICE_RETRY_MIN_BACKOFF)
+                            .filter(Pan123UploadPipeline::isRetryableSliceError)
+                            .doBeforeRetry(signal -> log.warn(
+                                "Retrying slice {} of preupload {} (retry {}): {}", sliceNo,
+                                created.preuploadId(), signal.totalRetries() + 1,
+                                Pan123Service.describeError(signal.failure())))))
+                    .then(service.completeUpload(credential, created.preuploadId())));
+        return completed.map(result -> new Pan123Service.UploadedFile(result.fileId(), false));
     }
 
     /**
@@ -261,9 +257,11 @@ final class Pan123UploadPipeline {
         return service.getUploadDomain(credential);
     }
 
-    private static Mono<Long> uploadSingle(Pan123Service service, Pan123Credential credential,
-                                           Content content, Target target, String md5,
-                                           long size, Optional<Set<Long>> existingFiles) {
+    private static Mono<Pan123Service.UploadedFile> uploadSingle(Pan123Service service,
+                                                                 Pan123Credential credential,
+                                                                 Content content, Target target,
+                                                                 String md5, long size,
+                                                                 Optional<Set<Long>> existingFiles) {
         return service.getUploadDomain(credential)
             .flatMap(domain -> content.uploadSingle(service, credential, domain, target, md5,
                 size, existingFiles));
@@ -284,13 +282,16 @@ final class Pan123UploadPipeline {
         }
 
         @Override
-        public Mono<Long> uploadSingle(Pan123Service service, Pan123Credential credential,
-                                       String uploadBase, Target target, String md5, long size,
-                                       Optional<Set<Long>> existingFiles) {
+        public Mono<Pan123Service.UploadedFile> uploadSingle(Pan123Service service,
+                                                             Pan123Credential credential,
+                                                             String uploadBase, Target target,
+                                                             String md5, long size,
+                                                             Optional<Set<Long>> existingFiles) {
             return service.singleUpload(credential, uploadBase, target.rootFolderId(),
                     target.apiFilename(), target.containDir(), target.duplicate(),
                     target.spaceType(), path, target.finalFileName(), md5, size, existingFiles)
-                .map(Pan123Service.SingleUploadResult::fileId);
+                .map(result -> new Pan123Service.UploadedFile(result.fileId(),
+                    result.preExisting()));
         }
     }
 
@@ -304,14 +305,17 @@ final class Pan123UploadPipeline {
         }
 
         @Override
-        public Mono<Long> uploadSingle(Pan123Service service, Pan123Credential credential,
-                                       String uploadBase, Target target, String md5, long size,
-                                       Optional<Set<Long>> existingFiles) {
+        public Mono<Pan123Service.UploadedFile> uploadSingle(Pan123Service service,
+                                                             Pan123Credential credential,
+                                                             String uploadBase, Target target,
+                                                             String md5, long size,
+                                                             Optional<Set<Long>> existingFiles) {
             return service.singleUploadBytes(credential, uploadBase, target.rootFolderId(),
                     target.apiFilename(), target.containDir(), target.duplicate(),
                     target.spaceType(), content, target.finalFileName(), md5, size,
                     existingFiles)
-                .map(Pan123Service.SingleUploadResult::fileId);
+                .map(result -> new Pan123Service.UploadedFile(result.fileId(),
+                    result.preExisting()));
         }
     }
 }

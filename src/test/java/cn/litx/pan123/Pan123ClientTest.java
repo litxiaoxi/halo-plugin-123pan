@@ -211,13 +211,13 @@ class Pan123ClientTest {
     @Test
     void bodyReadTransportErrorsAreMappedAsUnknownOutcome() {
         var reset = Pan123Client.mapNetworkError(new java.io.IOException("connection reset"));
-        assertTrue(reset instanceof IllegalStateException);
+        assertTrue(reset instanceof Pan123OutcomeUnknownException);
         assertFalse(reset instanceof Pan123RequestNotSentException);
         assertTrue(Pan123Client.isUnknownOutcome(reset));
 
         var readTimeout = Pan123Client.mapNetworkError(
             new io.netty.channel.ChannelException("read timeout"));
-        assertTrue(readTimeout instanceof IllegalStateException);
+        assertTrue(readTimeout instanceof Pan123OutcomeUnknownException);
         assertTrue(Pan123Client.isUnknownOutcome(readTimeout));
     }
 
@@ -229,7 +229,9 @@ class Pan123ClientTest {
             new Pan123ApiException(-1, "gateway", null, true)));
         assertFalse(Pan123Client.isUnknownOutcome(
             new Pan123ApiException(500, "rejected", null, false)));
-        assertTrue(Pan123Client.isUnknownOutcome(new IllegalStateException("timeout")));
+        assertTrue(Pan123Client.isUnknownOutcome(
+            new Pan123OutcomeUnknownException("timeout", null)));
+        assertFalse(Pan123Client.isUnknownOutcome(new IllegalStateException("logic error")));
         assertFalse(Pan123Client.isUnknownOutcome(new IllegalArgumentException("bad")));
     }
 
@@ -257,7 +259,7 @@ class Pan123ClientTest {
             java.net.URI.create("https://open-api.123pan.com/upload/v2/file/create"),
             new org.springframework.http.HttpHeaders());
         var mappedReset = Pan123Client.mapNetworkError(reset);
-        assertTrue(mappedReset instanceof IllegalStateException);
+        assertTrue(mappedReset instanceof Pan123OutcomeUnknownException);
         assertFalse(mappedReset instanceof Pan123RequestNotSentException);
     }
 
@@ -321,7 +323,7 @@ class Pan123ClientTest {
             java.net.URI.create("https://open-api.123pan.com/upload/v2/file/create"),
             new org.springframework.http.HttpHeaders());
         var mappedTlsReset = Pan123Client.mapNetworkError(tlsReset);
-        assertTrue(mappedTlsReset instanceof IllegalStateException);
+        assertTrue(mappedTlsReset instanceof Pan123OutcomeUnknownException);
         assertFalse(mappedTlsReset instanceof Pan123RequestNotSentException);
     }
 

@@ -153,17 +153,25 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                     return existingFilesMono
                         .flatMap(existingFiles -> uploadFile(credential, properties, fileInfo,
                             target, existingFiles))
-                        .flatMap(fileId -> service.getDirectLinkUrlOrTrash(credential, fileId,
-                                properties.getDirectLinkMode())
-                            .map(directUrl -> buildAttachment(finalFileName, logicalPath,
-                                fileInfo.size(), fileId, directUrl)));
+                        .flatMap(uploaded -> {
+                            var fileId = uploaded.fileId();
+                            // 覆盖模式恢复可能命中上传前已存在的同名文件（原地更新兜底），
+                            // 该文件不是本次新建，直链失败时不得回收
+                            var directLink = uploaded.preExisting()
+                                ? service.getDirectLinkUrl(credential, fileId,
+                                    properties.getDirectLinkMode())
+                                : service.getDirectLinkUrlOrTrash(credential, fileId,
+                                    properties.getDirectLinkMode());
+                            return directLink.map(directUrl -> buildAttachment(finalFileName,
+                                logicalPath, fileInfo.size(), fileId, directUrl));
+                        });
                 }))
             .doFinally(signal -> uploadingFile.remove(lockKey, Boolean.TRUE));
     }
 
     private static Long resolveDuplicateParameter(Pan123Properties properties) {
         return switch (properties.getDuplicateFilenameHandling()) {
-            case overwrite -> 2L;
+            case overwrite -> Pan123Service.DUPLICATE_OVERWRITE;
             case exception -> null;
             case randomAlphanumeric, randomAlphabetic -> 1L;
         };
@@ -202,10 +210,11 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
      * 新建的独立 fileID；未命中时沿用该任务上传分片。小文件在创建任务被拒绝、请求未发出
      * 或响应缺少可用任务信息时回退单步上传；具体容错由 {@link Pan123UploadPipeline} 统一处理。
      */
-    private Mono<Long> uploadFile(Pan123Credential credential,
-                                  Pan123Properties properties,
-                                  FileAnalyze fileInfo, Pan123UploadPipeline.Target target,
-                                  Optional<Set<Long>> existingFiles) {
+    private Mono<Pan123Service.UploadedFile> uploadFile(Pan123Credential credential,
+                                                        Pan123Properties properties,
+                                                        FileAnalyze fileInfo,
+                                                        Pan123UploadPipeline.Target target,
+                                                        Optional<Set<Long>> existingFiles) {
         boolean smallFile = fileInfo.size() <= properties.singleUploadThresholdBytes();
         return Pan123UploadPipeline.upload(service, credential, target,
             Pan123UploadPipeline.fileContent(fileInfo.path()), fileInfo.md5(), fileInfo.size(),

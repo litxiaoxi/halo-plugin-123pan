@@ -40,7 +40,7 @@ public class Pan123Service {
     private static final int MAX_RATE_LIMIT_RETRIES = 2;
     private static final Duration RATE_LIMIT_BACKOFF = Duration.ofSeconds(1);
     private static final Duration UPLOAD_DOMAIN_TTL = Duration.ofMinutes(10);
-    private static final long DUPLICATE_OVERWRITE = 2L;
+    public static final long DUPLICATE_OVERWRITE = 2L;
 
     private final Pan123Client client;
     private final Pan123TokenManager tokenManager;
@@ -63,13 +63,24 @@ public class Pan123Service {
                                       Function<String, Mono<Pan123Response>> request,
                                       boolean refreshed, int rateRetries) {
         return tokenManager.getToken(credential)
-            // 获取 token 失败说明业务请求未发出，但这不是“上传请求未发出”的证据：
-            // 不能保留 Pan123RequestNotSentException 触发单步上传回退或重复重试
-            .onErrorMap(error -> error instanceof Pan123RequestNotSentException
-                ? new IllegalStateException(error.getMessage(), error) : error)
+            .onErrorMap(Pan123Service::mapTokenFailure)
             .flatMap(token -> request.apply(token)
                 .flatMap(response -> handle(credential, request, response, token, refreshed,
                     rateRetries)));
+    }
+
+    /**
+     * 获取 token 失败说明业务请求未发出，但这不是“上传请求未发出”的证据，也不能当作
+     * “结果未知”：统一映射为普通 {@link IllegalStateException}，避免触发单步上传回退、
+     * 重复重试或文件列表恢复。
+     */
+    private static Throwable mapTokenFailure(Throwable error) {
+        var mapped = Pan123Client.mapNetworkError(error);
+        if (mapped instanceof Pan123RequestNotSentException
+            || mapped instanceof Pan123OutcomeUnknownException) {
+            return new IllegalStateException(mapped.getMessage(), mapped);
+        }
+        return mapped;
     }
 
     private Mono<Pan123Response> handle(Pan123Credential credential,
@@ -78,6 +89,7 @@ public class Pan123Service {
                                         boolean refreshed, int rateRetries) {
         if (response.tokenInvalid() && !refreshed) {
             return tokenManager.refreshToken(credential, usedToken)
+                .onErrorMap(Pan123Service::mapTokenFailure)
                 .flatMap(newToken -> request.apply(newToken)
                     .flatMap(retried -> handle(credential, request, retried, newToken, true,
                         rateRetries)));
@@ -140,7 +152,7 @@ public class Pan123Service {
                                                  Integer spaceType, Path file,
                                                  String filePartName, String etag, long size) {
         return singleUpload(credential, uploadBase, parentFileId, apiFilename, containDir,
-            duplicate, spaceType, file, filePartName, etag, size, Optional.of(Set.of()));
+            duplicate, spaceType, file, filePartName, etag, size, Optional.empty());
     }
 
     /**
@@ -168,7 +180,7 @@ public class Pan123Service {
                                                       byte[] content, String filePartName,
                                                       String etag, long size) {
         return singleUploadBytes(credential, uploadBase, parentFileId, apiFilename, containDir,
-            duplicate, spaceType, content, filePartName, etag, size, Optional.of(Set.of()));
+            duplicate, spaceType, content, filePartName, etag, size, Optional.empty());
     }
 
     public Mono<SingleUploadResult> singleUploadBytes(Pan123Credential credential,
@@ -253,9 +265,8 @@ public class Pan123Service {
                     log.warn("无法确认上传前目标目录状态，放弃恢复以避免误用已有文件");
                     return Mono.error(error);
                 }
-                return recoverSingleUploadWithOverwriteFallback(credential, parentFileId,
-                        apiFilename, containDir, duplicate, spaceType, etag, size,
-                        existingFileIds.get())
+                return recoverSingleUploadResult(credential, parentFileId, apiFilename,
+                        containDir, duplicate, spaceType, etag, size, existingFileIds.get())
                     .onErrorResume(recoverError -> {
                         log.warn("单步上传后恢复查询文件失败: {}", recoverError.getMessage());
                         return Mono.empty();
@@ -298,8 +309,8 @@ public class Pan123Service {
             log.warn("无法确认上传前目标目录状态，放弃恢复以避免误用已有文件");
             return incompleteSingleUploadError(credential, fileId, response);
         }
-        return recoverSingleUploadWithOverwriteFallback(credential, parentFileId, apiFilename,
-                containDir, duplicate, spaceType, etag, size, existingFileIds.get())
+        return recoverSingleUploadResult(credential, parentFileId, apiFilename, containDir,
+                duplicate, spaceType, etag, size, existingFileIds.get())
             .onErrorResume(recoverError -> {
                 log.warn("单步上传后恢复查询文件失败: {}", recoverError.getMessage());
                 return Mono.empty();
@@ -326,51 +337,40 @@ public class Pan123Service {
             response.traceId()));
     }
 
-    /**
-     * 恢复单步上传文件。覆盖模式（duplicate=2）下 123 云盘可能原地更新并保留原 fileID：
-     * 先排除上传前已有的同名文件，找不到时再允许按大小 + etag 匹配（仅覆盖模式）。
-     */
-    private Mono<SingleUploadResult> recoverSingleUploadWithOverwriteFallback(
-            Pan123Credential credential, long parentFileId, String apiFilename, boolean containDir,
-            Long duplicate, Integer spaceType, String etag, long size,
-            Set<Long> excludedFileIds) {
-        var primary = recoverSingleUpload(credential, parentFileId, apiFilename, containDir,
-            spaceType, etag, size, excludedFileIds, 0);
-        if (duplicate != null && duplicate == DUPLICATE_OVERWRITE
-            && !excludedFileIds.isEmpty()) {
-            return primary.switchIfEmpty(Mono.defer(() -> recoverSingleUpload(credential,
-                parentFileId, apiFilename, containDir, spaceType, etag, size, Set.of(), 0)));
-        }
-        return primary;
+    private Mono<SingleUploadResult> recoverSingleUploadResult(Pan123Credential credential,
+                                                               long parentFileId,
+                                                               String apiFilename,
+                                                               boolean containDir,
+                                                               Long duplicate, Integer spaceType,
+                                                               String etag, long size,
+                                                               Set<Long> excludedFileIds) {
+        return recoverSingleUpload(credential, parentFileId, apiFilename, containDir, spaceType,
+            etag, size, excludedFileIds, duplicate, 0)
+            .map(recovered -> new SingleUploadResult(recovered.fileId(), true,
+                recovered.preExisting()));
     }
 
     /**
      * 上传请求结果未知时（如创建任务响应丢失），按目标目录 + 文件名 + 大小 + etag 分页查找
-     * 已创建的文件，找到返回 fileId，找不到返回空。用于避免重复上传产生孤儿文件。
+     * 本次上传创建的文件，找到返回 fileId，找不到返回空。用于避免重复上传产生孤儿文件。
+     *
+     * <p>{@code excludedFileIds} 为上传前目标目录中已存在的同名文件 ID，不会被当作本次上传
+     * 新建的文件；覆盖模式（duplicate=2）下 123 云盘可能原地更新并保留原 fileID，因此同一
+     * 次目录列举中会记录命中 excluded 的匹配项并直接返回，标记 {@code preExisting=true}，
+     * 避免等待重试周期，也提示调用方后续失败时不得回收该已有文件。
      */
-    public Mono<Long> recoverUploadedFileId(Pan123Credential credential, long parentFileId,
-                                            String apiFilename, boolean containDir,
-                                            Integer spaceType, String etag, long size) {
-        return recoverUploadedFileId(credential, parentFileId, apiFilename, containDir, spaceType,
-            etag, size, Set.of());
-    }
-
-    /**
-     * 同 {@link #recoverUploadedFileId(Pan123Credential, long, String, boolean, Integer, String, long)}，
-     * 但忽略 {@code excludedFileIds} 中的文件（上传前目标目录已存在的同名文件），
-     * 避免把已有文件误认为本次上传结果并在后续失败时被回收。
-     */
-    public Mono<Long> recoverUploadedFileId(Pan123Credential credential, long parentFileId,
-                                            String apiFilename, boolean containDir,
-                                            Integer spaceType, String etag, long size,
-                                            Set<Long> excludedFileIds) {
+    public Mono<UploadedFile> recoverUploadedFile(Pan123Credential credential, long parentFileId,
+                                                  String apiFilename, boolean containDir,
+                                                  Integer spaceType, String etag, long size,
+                                                  Set<Long> excludedFileIds, Long duplicate) {
         return recoverSingleUpload(credential, parentFileId, apiFilename, containDir, spaceType,
-            etag, size, excludedFileIds, 0).map(SingleUploadResult::fileId);
+            etag, size, excludedFileIds, duplicate, 0);
     }
 
     /**
      * 列出目标目录中当前与目标文件名匹配的未删除文件 ID（不校验大小/etag）。
      * 上传前调用，作为结果未知时恢复查询的排除集合，防止误用已有同名文件。
+     * 目录尚未解析到时返回空 Mono（快照不可用），不能当作“目标目录没有同名文件”。
      */
     public Mono<List<Long>> findExistingUploadFileIds(Pan123Credential credential,
                                                       long parentFileId, String apiFilename,
@@ -384,22 +384,22 @@ public class Pan123Service {
                 .filter(item -> item.type() == 0 && item.trashed() == 0
                     && target.filename().equals(item.filename()))
                 .map(FileItem::fileId)
-                .collectList())
-            .defaultIfEmpty(List.of());
+                .collectList());
     }
 
-    private Mono<SingleUploadResult> recoverSingleUpload(Pan123Credential credential,
-                                                         long parentFileId, String apiFilename,
-                                                         boolean containDir, Integer spaceType,
-                                                         String etag, long size,
-                                                         Set<Long> excludedFileIds, int attempt) {
+    private Mono<UploadedFile> recoverSingleUpload(Pan123Credential credential,
+                                                   long parentFileId, String apiFilename,
+                                                   boolean containDir, Integer spaceType,
+                                                   String etag, long size,
+                                                   Set<Long> excludedFileIds, Long duplicate,
+                                                   int attempt) {
         var target = parseTargetPath(apiFilename, containDir);
         Mono<Long> folderMono = target.folderSegments().isEmpty()
             ? Mono.just(parentFileId)
             : resolveRecoveryFolder(credential, parentFileId, target.folderSegments(), spaceType,
                 0);
         return folderMono.flatMap(folderId -> recoverInFolder(credential, folderId,
-            target.filename(), spaceType, etag, size, excludedFileIds, attempt));
+            target.filename(), spaceType, etag, size, excludedFileIds, duplicate, attempt));
     }
 
     /**
@@ -422,31 +422,47 @@ public class Pan123Service {
 
     /**
      * 目录只解析一次，重试时仅重新分页查询该目录，避免每次重试都重新解析目录路径并全量翻页。
+     * 单次列举同时收集本次新建文件与覆盖模式下原地更新的已有文件，命中已有文件时立即返回，
+     * 不再先跑满排除集合的重试周期。
      */
-    private Mono<SingleUploadResult> recoverInFolder(Pan123Credential credential, long folderId,
-                                                     String expectedFilename, Integer spaceType,
-                                                     String etag, long size,
-                                                     Set<Long> excludedFileIds, int attempt) {
+    private Mono<UploadedFile> recoverInFolder(Pan123Credential credential, long folderId,
+                                               String expectedFilename, Integer spaceType,
+                                               String etag, long size,
+                                               Set<Long> excludedFileIds, Long duplicate,
+                                               int attempt) {
+        boolean allowOverwriteFallback = duplicate != null && duplicate == DUPLICATE_OVERWRITE;
         return listAllFilesInFolder(credential, folderId, spaceType)
             .filter(item -> item.type() == 0 && item.trashed() == 0
                 && expectedFilename.equals(item.filename())
                 && item.size() == size
-                && matchesRecoveredEtag(item.etag(), etag)
-                && !excludedFileIds.contains(item.fileId()))
-            .next()
-            .map(item -> {
-                log.info("已通过文件列表恢复上传文件，fileId={}, filename={}",
-                    item.fileId(), expectedFilename);
-                return new SingleUploadResult(item.fileId(), true);
-            })
-            .switchIfEmpty(Mono.defer(() -> {
+                && matchesRecoveredEtag(item.etag(), etag))
+            .collectList()
+            .flatMap(matches -> {
+                var owned = matches.stream()
+                    .filter(item -> !excludedFileIds.contains(item.fileId()))
+                    .findFirst();
+                if (owned.isPresent()) {
+                    log.info("已通过文件列表恢复上传文件，fileId={}, filename={}",
+                        owned.get().fileId(), expectedFilename);
+                    return Mono.just(new UploadedFile(owned.get().fileId(), false));
+                }
+                if (allowOverwriteFallback) {
+                    var preExisting = matches.stream()
+                        .filter(item -> excludedFileIds.contains(item.fileId()))
+                        .findFirst();
+                    if (preExisting.isPresent()) {
+                        log.info("覆盖模式已通过文件列表恢复原地更新的已有文件，fileId={}, "
+                            + "filename={}", preExisting.get().fileId(), expectedFilename);
+                        return Mono.just(new UploadedFile(preExisting.get().fileId(), true));
+                    }
+                }
                 if (attempt >= MAX_RECOVERY_ATTEMPTS) {
-                    return Mono.<SingleUploadResult>empty();
+                    return Mono.<UploadedFile>empty();
                 }
                 return Mono.delay(Duration.ofMillis(RECOVERY_RETRY_DELAY_MS))
                     .then(Mono.defer(() -> recoverInFolder(credential, folderId, expectedFilename,
-                        spaceType, etag, size, excludedFileIds, attempt + 1)));
-            }));
+                        spaceType, etag, size, excludedFileIds, duplicate, attempt + 1)));
+            });
     }
 
     private static TargetPath parseTargetPath(String apiFilename, boolean containDir) {
@@ -573,8 +589,11 @@ public class Pan123Service {
                 return retryComplete(credential, preuploadId, attempt, response);
             })
             .onErrorResume(error -> {
-                if (error instanceof IllegalStateException) {
-                    log.warn("完成上传接口网络异常，继续轮询校验结果: {}", error.getMessage());
+                if (error instanceof IllegalStateException
+                    || (error instanceof Pan123ApiException apiError
+                        && apiError.isOutcomeUnknown())) {
+                    log.warn("完成上传接口网络异常或结果未知，继续轮询校验结果: {}",
+                        error.getMessage());
                     return retryCompleteAfterError(credential, preuploadId, attempt, error);
                 }
                 return Mono.error(error);
@@ -819,15 +838,32 @@ public class Pan123Service {
     public record FileListResult(long lastFileId, List<FileItem> fileList) {
     }
 
-    public record SingleUploadResult(long fileId, boolean completed) {
+    public record SingleUploadResult(long fileId, boolean completed, boolean preExisting) {
+
+        public SingleUploadResult(long fileId, boolean completed) {
+            this(fileId, completed, false);
+        }
+    }
+
+    /**
+     * 上传结果文件：{@code preExisting=true} 表示结果来自上传前已存在的同名文件（仅覆盖模式
+     * 原地更新兜底恢复时可能为 true），后续失败不得回收该文件。
+     */
+    public record UploadedFile(long fileId, boolean preExisting) {
     }
 
     public record CreateUploadResult(boolean reuse, long fileId, String preuploadId,
-                                     long sliceSize, List<String> servers, boolean recovered) {
+                                     long sliceSize, List<String> servers, boolean recovered,
+                                     boolean preExisting) {
 
         public CreateUploadResult(boolean reuse, long fileId, String preuploadId, long sliceSize,
                                   List<String> servers) {
-            this(reuse, fileId, preuploadId, sliceSize, servers, false);
+            this(reuse, fileId, preuploadId, sliceSize, servers, false, false);
+        }
+
+        public CreateUploadResult(boolean reuse, long fileId, String preuploadId, long sliceSize,
+                                  List<String> servers, boolean recovered) {
+            this(reuse, fileId, preuploadId, sliceSize, servers, recovered, false);
         }
     }
 

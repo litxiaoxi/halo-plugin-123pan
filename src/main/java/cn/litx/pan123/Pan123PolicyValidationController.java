@@ -65,14 +65,17 @@ public class Pan123PolicyValidationController {
                 return Pan123UploadPipeline.upload(service, credential, target,
                         Pan123UploadPipeline.bytesContent(content), md5, content.length,
                         smallFile, Optional.of(Set.of()))
-                    .flatMap(fileId -> service.getDirectLinkUrlOrTrash(credential, fileId,
-                            properties.getDirectLinkMode())
-                        .then(service.trash(credential, List.of(fileId))
-                            .onErrorResume(error -> {
-                                log.warn("Failed to clean validation file {}: {}",
-                                    fileId, Pan123Service.describeError(error));
-                                return Mono.empty();
-                            })));
+                    .flatMap(uploaded -> {
+                        var fileId = uploaded.fileId();
+                        return service.getDirectLinkUrlOrTrash(credential, fileId,
+                                properties.getDirectLinkMode())
+                            .then(service.trash(credential, List.of(fileId))
+                                .onErrorResume(error -> {
+                                    log.warn("Failed to clean validation file {}: {}",
+                                        fileId, Pan123Service.describeError(error));
+                                    return Mono.empty();
+                                }));
+                    });
             }));
     }
 }

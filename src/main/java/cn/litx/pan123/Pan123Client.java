@@ -319,13 +319,13 @@ public class Pan123Client {
             if (isRequestNotSent(e)) {
                 return new Pan123RequestNotSentException(message, e);
             }
-            return new IllegalStateException(message, e);
+            return new Pan123OutcomeUnknownException(message, e);
         }
         if (throwable instanceof TimeoutException e) {
-            return new IllegalStateException("123 云盘接口请求超时，请稍后重试", e);
+            return new Pan123OutcomeUnknownException("123 云盘接口请求超时，请稍后重试", e);
         }
         if (isTransportFailure(throwable)) {
-            return new IllegalStateException("123 云盘接口通信异常，请稍后重试: "
+            return new Pan123OutcomeUnknownException("123 云盘接口通信异常，请稍后重试: "
                 + throwable.getMessage(), throwable);
         }
         return throwable;
@@ -334,7 +334,7 @@ public class Pan123Client {
     /**
      * 收到响应头后读取响应体阶段抛出的传输异常（读取超时、连接被提前关闭、连接重置等）：
      * 请求可能已被远端处理（如已创建文件），必须归类为结果未知，统一映射为
-     * {@link IllegalStateException}，避免原始 Netty/IO 异常直接暴露或绕过恢复逻辑。
+     * {@link Pan123OutcomeUnknownException}，避免原始 Netty/IO 异常直接暴露或绕过恢复逻辑。
      */
     private static boolean isTransportFailure(Throwable throwable) {
         for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
@@ -354,8 +354,8 @@ public class Pan123Client {
 
     /**
      * 上传类请求错误是否属于结果未知：请求可能已到达远端并产生副作用，需要先按文件列表恢复，
-     * 不能直接重传或回退。请求确定未发出（{@link Pan123RequestNotSentException}）
-     * 与明确业务拒绝不算未知。创建任务与单步上传共用同一判定。
+     * 不能直接重传或回退。请求确定未发出（{@link Pan123RequestNotSentException}）、
+     * 普通 {@link IllegalStateException} 与明确业务拒绝不算未知。创建任务与单步上传共用同一判定。
      */
     static boolean isUnknownOutcome(Throwable error) {
         if (error instanceof Pan123RequestNotSentException) {
@@ -364,7 +364,7 @@ public class Pan123Client {
         if (error instanceof Pan123ApiException apiError) {
             return apiError.isOutcomeUnknown();
         }
-        return error instanceof IllegalStateException;
+        return error instanceof Pan123OutcomeUnknownException;
     }
 
     /**
