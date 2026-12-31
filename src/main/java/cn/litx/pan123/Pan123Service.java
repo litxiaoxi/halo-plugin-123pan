@@ -389,26 +389,30 @@ public class Pan123Service {
      * 列出目标目录中当前与目标文件名匹配的未删除文件 ID（不校验大小/etag）。
      * 上传前调用，作为结果未知时恢复查询的排除集合，防止误用已有同名文件。
      *
-     * <p>带目录路径时若目标目录无法解析（可能尚未创建，也可能刚创建尚未出现在列表中），
-     * 返回错误由调用方视为快照不可用，不能当作“确认不存在同名文件”的空快照，否则
-     * 结果未知恢复时会把目录中已有同名文件误判为本次新建。
+     * <p>带目录路径时若目标目录不存在，其中不可能存在同名文件，返回空快照；目录列举本身
+     * 失败（网络、API 错误）仍向上抛错，由调用方视为快照不可用。
      */
     public Mono<List<Long>> findExistingUploadFileIds(Pan123Credential credential,
                                                       long parentFileId, String apiFilename,
                                                       boolean containDir, Integer spaceType) {
         var target = parseTargetPath(apiFilename, containDir);
-        Mono<Long> folderMono = target.folderSegments().isEmpty()
-            ? Mono.just(parentFileId)
+        Mono<Optional<Long>> folderMono = target.folderSegments().isEmpty()
+            ? Mono.just(Optional.of(parentFileId))
             : findFolderIdByPath(credential, parentFileId, target.folderSegments(), spaceType)
-                .switchIfEmpty(Mono.error(new IllegalStateException(
-                    "目标目录尚未就绪，无法确认已有文件: "
-                        + String.join("/", target.folderSegments()))));
-        return folderMono.flatMap(folderId -> listAllFilesInFolder(credential, folderId,
-                spaceType)
-            .filter(item -> item.type() == 0 && item.trashed() == 0
-                && target.filename().equals(item.filename()))
-            .map(FileItem::fileId)
-            .collectList());
+                .map(Optional::of)
+                .defaultIfEmpty(Optional.empty());
+        return folderMono.flatMap(folderId -> {
+            if (folderId.isEmpty()) {
+                log.info("上传目标目录尚不存在，视为无已存在同名文件: {}",
+                    String.join("/", target.folderSegments()));
+                return Mono.just(List.of());
+            }
+            return listAllFilesInFolder(credential, folderId.get(), spaceType)
+                .filter(item -> item.type() == 0 && item.trashed() == 0
+                    && target.filename().equals(item.filename()))
+                .map(FileItem::fileId)
+                .collectList();
+        });
     }
 
     private Mono<UploadedFile> recoverSingleUpload(Pan123Credential credential,
@@ -627,13 +631,15 @@ public class Pan123Service {
                 return retryComplete(credential, preuploadId, attempt, response);
             })
             .onErrorResume(error -> {
-                // 仅结果未知（响应丢失、网关 5xx/408）才继续轮询；普通 IllegalStateException
-                // （包括被包装为 Pan123TokenException 的 token 获取失败）必须立即失败，
-                // 否则会无意义地轮询 60 次并重复请求必然失败的 token 接口
-                if (error instanceof Pan123OutcomeUnknownException
+                // 仅瞬态失败（请求未发出、结果未知、网关 5xx/408）才继续轮询：分片已全部上传，
+                // 完成接口本身幂等且会轮询校验结果；普通 IllegalStateException（包括被包装为
+                // Pan123TokenException 的 token 获取失败）必须立即失败，否则会无意义地轮询 60 次
+                // 并重复请求必然失败的 token 接口
+                if (error instanceof Pan123RequestNotSentException
+                    || error instanceof Pan123OutcomeUnknownException
                     || (error instanceof Pan123ApiException apiError
                         && apiError.isOutcomeUnknown())) {
-                    log.warn("完成上传接口结果未知，继续轮询校验结果: {}",
+                    log.warn("完成上传接口瞬态失败，继续轮询校验结果: {}",
                         error.getMessage());
                     return retryCompleteAfterError(credential, preuploadId, attempt, error);
                 }

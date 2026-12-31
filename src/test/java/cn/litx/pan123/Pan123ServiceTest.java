@@ -675,13 +675,12 @@ class Pan123ServiceTest {
     }
 
     @Test
-    void findExistingUploadFileIdsFailsWhenTargetFolderNotYetReady() {
+    void findExistingUploadFileIdsReturnsEmptyWhenTargetFolderMissing() {
         client.handler = request -> Mono.just(ok("{\"lastFileId\":-1,\"fileList\":[]}"));
-        // 目录可能尚未创建或刚创建尚未出现在列表中，不能当作“确认不存在同名文件”的空快照
-        var exception = assertThrows(IllegalStateException.class,
-            () -> service.findExistingUploadFileIds(CREDENTIAL, 10L, "/missing/photo.png", true,
-                null).block());
-        assertTrue(exception.getMessage().contains("目标目录"), exception.getMessage());
+        // 目标目录不存在时其中不可能已有同名文件，应返回可用（空）快照
+        var ids = service.findExistingUploadFileIds(CREDENTIAL, 10L, "/missing/photo.png", true,
+            null).block();
+        assertEquals(List.of(), ids);
     }
 
     @Test
@@ -1088,6 +1087,25 @@ class Pan123ServiceTest {
 
         assertNotNull(result);
         assertEquals(556L, result.fileId());
+        assertEquals(2, client.requests.size());
+    }
+
+    @Test
+    void completeUploadRetriesAfterRequestNotSent() {
+        var attempt = new int[] {0};
+        client.handler = request -> {
+            attempt[0]++;
+            if (attempt[0] == 1) {
+                return Mono.error(new Pan123RequestNotSentException("connection refused",
+                    new java.net.ConnectException("refused")));
+            }
+            return Mono.just(ok("{\"completed\":true,\"fileID\":558}"));
+        };
+
+        var result = service.completeUpload(CREDENTIAL, "pre-1").block();
+
+        assertNotNull(result);
+        assertEquals(558L, result.fileId());
         assertEquals(2, client.requests.size());
     }
 

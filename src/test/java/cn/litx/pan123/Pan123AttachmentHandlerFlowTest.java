@@ -98,8 +98,20 @@ class Pan123AttachmentHandlerFlowTest {
 
     private static Pan123AttachmentHandler.DeleteContext deleteContext(Attachment attachment,
                                                                        String configJson) {
+        return deleteContext(attachment, configJson, null);
+    }
+
+    private static Pan123AttachmentHandler.DeleteContext deleteContext(Attachment attachment,
+                                                                       String configJson,
+                                                                       String policyName) {
         var context = mock(Pan123AttachmentHandler.DeleteContext.class);
-        when(context.policy()).thenReturn(policy("pan123"));
+        var policy = policy("pan123");
+        if (policyName != null) {
+            var policyMetadata = new Metadata();
+            policyMetadata.setName(policyName);
+            policy.setMetadata(policyMetadata);
+        }
+        when(context.policy()).thenReturn(policy);
         when(context.configMap()).thenReturn(configMap(configJson));
         when(context.attachment()).thenReturn(attachment);
         return context;
@@ -111,6 +123,22 @@ class Pan123AttachmentHandlerFlowTest {
         metadata.setName("att-1");
         metadata.setAnnotations(annotations);
         attachment.setMetadata(metadata);
+        return attachment;
+    }
+
+    private static Attachment attachment(String name, Map<String, String> annotations,
+                                         Map<String, String> labels, String policyName) {
+        var attachment = new Attachment();
+        var metadata = new Metadata();
+        metadata.setName(name);
+        metadata.setAnnotations(annotations);
+        metadata.setLabels(labels);
+        attachment.setMetadata(metadata);
+        if (policyName != null) {
+            var spec = new Attachment.AttachmentSpec();
+            spec.setPolicyName(policyName);
+            attachment.setSpec(spec);
+        }
         return attachment;
     }
 
@@ -560,6 +588,29 @@ class Pan123AttachmentHandlerFlowTest {
     }
 
     @Test
+    void uploadPreExistingFileMarksSharedCheckAnnotationAndLabel() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.findExistingUploadFileIds(CREDENTIAL, 10L, "photo.png", false, null))
+            .thenReturn(Mono.just(List.of(555L)));
+        stubSmallFileUploadSuccess(555L);
+        when(service.getDirectLinkUrl(CREDENTIAL, 555L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+
+        var attachment = handler.upload(uploadContext("photo.png", content, config)).block();
+
+        assertNotNull(attachment);
+        assertEquals("true", attachment.getMetadata().getAnnotations()
+            .get(Pan123AttachmentHandler.ANNO_PRE_EXISTING_FILE));
+        assertEquals("555", attachment.getMetadata().getLabels()
+            .get(Pan123AttachmentHandler.LABEL_FILE_ID));
+    }
+
+    @Test
     void singleUploadFallbackReceivesSnapshotExclusion() {
         stubCredential();
         var content = "hello".getBytes(StandardCharsets.UTF_8);
@@ -737,6 +788,9 @@ class Pan123AttachmentHandlerFlowTest {
         assertEquals("photo.png", annotations.get(Pan123AttachmentHandler.ANNO_OBJECT_NAME));
         assertEquals(DIRECT_URL, annotations.get(Pan123AttachmentHandler.ANNO_DIRECT_URL));
         assertEquals(DIRECT_URL, annotations.get("storage.halo.run/external-link"));
+        assertNull(annotations.get(Pan123AttachmentHandler.ANNO_PRE_EXISTING_FILE));
+        assertEquals("555", attachment.getMetadata().getLabels()
+            .get(Pan123AttachmentHandler.LABEL_FILE_ID));
 
         var md5 = DigestUtils.md5DigestAsHex(content);
         // 探测秒传时已创建上传任务，未命中时沿用它上传分片，避免遗留未使用的上传任务
@@ -1258,6 +1312,79 @@ class Pan123AttachmentHandlerFlowTest {
             "{\"credentialSecret\":\"sec\"}")).block();
 
         assertNotNull(result);
+        verify(service, never()).trash(any(), anyList());
+    }
+
+    @Test
+    void deleteTrashesWithoutScanningWhenLabelIndexedAndUnshared() {
+        stubCredential();
+        when(service.trash(CREDENTIAL, List.of(123L))).thenReturn(Mono.empty());
+        when(extensionClient.<Attachment>listAll(eq(Attachment.class), any(), any()))
+            .thenReturn(Flux.empty());
+        var attachment = attachment("att-1",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"),
+            Map.of(Pan123AttachmentHandler.LABEL_FILE_ID, "123"), "policy-1");
+
+        var result = handler.delete(deleteContext(attachment,
+            "{\"credentialSecret\":\"sec\"}", "policy-1")).block();
+
+        assertNotNull(result);
+        verify(extensionClient).listAll(eq(Attachment.class), any(), any());
+        verify(extensionClient, never()).list(eq(Attachment.class), any(), any());
+        verify(service).trash(CREDENTIAL, List.of(123L));
+    }
+
+    @Test
+    void deleteSkipsWhenLabelIndexedAttachmentShared() {
+        stubCredential();
+        var other = attachment("att-2",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"),
+            Map.of(Pan123AttachmentHandler.LABEL_FILE_ID, "123"), "policy-1");
+        when(extensionClient.<Attachment>listAll(eq(Attachment.class), any(), any()))
+            .thenReturn(Flux.just(other));
+        var attachment = attachment("att-1",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"),
+            Map.of(Pan123AttachmentHandler.LABEL_FILE_ID, "123"), "policy-1");
+
+        var result = handler.delete(deleteContext(attachment,
+            "{\"credentialSecret\":\"sec\"}", "policy-1")).block();
+
+        assertNotNull(result);
+        verify(service, never()).trash(any(), anyList());
+    }
+
+    @Test
+    void deleteIgnoresSameFileIdFromOtherPolicy() {
+        stubCredential();
+        when(service.trash(CREDENTIAL, List.of(123L))).thenReturn(Mono.empty());
+        var other = attachment("att-2",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"),
+            Map.of(Pan123AttachmentHandler.LABEL_FILE_ID, "123"), "policy-2");
+        when(extensionClient.<Attachment>listAll(eq(Attachment.class), any(), any()))
+            .thenReturn(Flux.just(other));
+        var attachment = attachment("att-1",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"),
+            Map.of(Pan123AttachmentHandler.LABEL_FILE_ID, "123"), "policy-1");
+
+        var result = handler.delete(deleteContext(attachment,
+            "{\"credentialSecret\":\"sec\"}", "policy-1")).block();
+
+        assertNotNull(result);
+        verify(service).trash(CREDENTIAL, List.of(123L));
+    }
+
+    @Test
+    void deleteFailsWhenReferenceCheckFailsInsteadOfLeakingRemoteFile() {
+        stubCredential();
+        when(extensionClient.<Attachment>list(eq(Attachment.class), any(), any()))
+            .thenReturn(Flux.error(new IllegalStateException("store unavailable")));
+        var attachment = attachment(Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"));
+
+        var error = assertThrows(ServerErrorException.class,
+            () -> handler.delete(deleteContext(attachment,
+                "{\"credentialSecret\":\"sec\"}")).block());
+
+        assertTrue(error.getReason().contains("store unavailable"), error.getReason());
         verify(service, never()).trash(any(), anyList());
     }
 

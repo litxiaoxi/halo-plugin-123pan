@@ -25,6 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.MediaType;
 import org.springframework.http.MediaTypeFactory;
 import org.springframework.util.StringUtils;
@@ -37,6 +38,7 @@ import run.halo.app.core.extension.attachment.Constant;
 import run.halo.app.core.extension.attachment.Policy;
 import run.halo.app.core.extension.attachment.endpoint.AttachmentHandler;
 import run.halo.app.extension.ConfigMap;
+import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 
@@ -53,6 +55,15 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
     public static final String ANNO_OBJECT_NAME = "pan123.litx.cn/object-name";
     public static final String ANNO_DIRECT_URL = "pan123.litx.cn/direct-url";
     public static final String ANNO_SKIP_REMOTE_DELETION = "pan123.litx.cn/skip-remote-deletion";
+    /**
+     * 标记本次上传复用了上传前已存在的 fileID（覆盖模式原地更新），可能存在旧版本上传的
+     * 未加索引标签的附件引用同一文件，删除时需要回退全量扫描确认引用。
+     */
+    public static final String ANNO_PRE_EXISTING_FILE = "pan123.litx.cn/pre-existing-file";
+    /**
+     * 用于按 fileID 索引查询共享引用附件的标签（值为 fileId），避免删除时全量扫描附件。
+     */
+    public static final String LABEL_FILE_ID = "pan123.litx.cn/file-id";
 
     private final Pan123Service service;
     private final Pan123CredentialResolver credentialResolver;
@@ -173,7 +184,7 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                                         properties.getDirectLinkMode());
                                 return directLink.map(directUrl ->
                                     buildAttachment(finalFileName, logicalPath, fileInfo.size(),
-                                        fileId, directUrl));
+                                        fileId, directUrl, preExisting));
                             }));
                 }))
             .doFinally(signal -> uploadingFile.remove(lockKey, Boolean.TRUE));
@@ -232,7 +243,7 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
     }
 
     private Attachment buildAttachment(String finalFileName, String logicalPath, long size,
-                                       long fileId, String directUrl) {
+                                       long fileId, String directUrl, boolean preExisting) {
         var metadata = new Metadata();
         metadata.setName(UUID.randomUUID().toString());
         var annotations = new HashMap<String, String>();
@@ -240,7 +251,11 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
         annotations.put(ANNO_OBJECT_NAME, logicalPath);
         annotations.put(ANNO_DIRECT_URL, directUrl);
         annotations.put(Constant.EXTERNAL_LINK_ANNO_KEY, directUrl);
+        if (preExisting) {
+            annotations.put(ANNO_PRE_EXISTING_FILE, "true");
+        }
         metadata.setAnnotations(annotations);
+        metadata.setLabels(new HashMap<>(Map.of(LABEL_FILE_ID, String.valueOf(fileId))));
 
         var spec = new Attachment.AttachmentSpec();
         spec.setSize(size);
@@ -285,14 +300,13 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                         "附件中的 123 云盘文件 ID 不合法: " + fileId));
                 }
                 var properties = Pan123Properties.fromConfigMap(context.configMap());
+                var policyName = resolvePolicyName(context.policy(), attachment);
                 // 覆盖模式原地更新会保留旧 fileID，新旧附件可能引用同一 123 云盘文件；
-                // 只要仍有其他附件引用该 fileID，就不能移入回收站
-                return isFileIdReferencedByOtherAttachment(attachment, parsedFileId)
-                    .onErrorResume(error -> {
-                        log.warn("检查 123 云盘文件 {} 是否被其他附件引用失败，跳过回收: {}",
-                            parsedFileId, error.getMessage());
-                        return Mono.just(true);
-                    })
+                // 只要仍有同一存储策略下的其他附件引用该 fileID，就不能移入回收站
+                return isFileIdReferencedByOtherAttachment(attachment, parsedFileId, policyName)
+                    .doOnError(error -> log.warn(
+                        "检查 123 云盘文件 {} 是否被其他附件引用失败，中止删除: {}",
+                        parsedFileId, Pan123Service.describeError(error)))
                     .flatMap(shared -> {
                         if (shared) {
                             log.info("Skip deleting 123pan file {} for attachment {}: "
@@ -309,20 +323,58 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
             .onErrorMap(Pan123ExceptionHandler::map);
     }
 
+    private static String resolvePolicyName(Policy policy, Attachment attachment) {
+        if (policy != null && policy.getMetadata() != null
+            && StringUtils.hasText(policy.getMetadata().getName())) {
+            return policy.getMetadata().getName();
+        }
+        var spec = attachment == null ? null : attachment.getSpec();
+        return spec == null ? null : spec.getPolicyName();
+    }
+
     private Mono<Boolean> isFileIdReferencedByOtherAttachment(Attachment attachment,
-                                                              long fileId) {
+                                                              long fileId,
+                                                              String policyName) {
         var metadata = attachment.getMetadata();
         var selfName = metadata == null ? null : metadata.getName();
+        var annotations = metadata == null ? null : metadata.getAnnotations();
+        var labels = metadata == null ? null : metadata.getLabels();
         var expectedFileId = String.valueOf(fileId);
-        return extensionClient.list(Attachment.class, other -> {
-                var otherMetadata = other.getMetadata();
-                if (otherMetadata == null || Objects.equals(selfName, otherMetadata.getName())) {
-                    return false;
-                }
-                var otherFileId = getAnnotation(other, ANNO_FILE_ID);
-                return otherFileId != null && expectedFileId.equals(otherFileId.trim());
-            }, Comparator.comparing(other -> other.getMetadata().getName()))
+        boolean indexed = labels != null && expectedFileId.equals(labels.get(LABEL_FILE_ID))
+            && (annotations == null || annotations.get(ANNO_PRE_EXISTING_FILE) == null);
+        if (indexed) {
+            // 新版本上传且 fileID 为本次新建的附件可通过标签索引精确查询同 fileID 附件
+            var options = ListOptions.builder()
+                .labelSelector()
+                    .eq(LABEL_FILE_ID, expectedFileId)
+                .end()
+                .build();
+            return extensionClient.listAll(Attachment.class, options, Sort.unsorted())
+                .filter(other -> isOtherReference(other, selfName, expectedFileId, policyName))
+                .hasElements();
+        }
+        // 旧版本上传的附件没有索引标签，或本次上传复用了上传前已存在的 fileID（可能存在
+        // 未加标签的旧附件引用同一文件），退回全量扫描以确保不会误回收仍被引用的文件
+        return extensionClient.list(Attachment.class,
+                other -> isOtherReference(other, selfName, expectedFileId, policyName),
+                Comparator.comparing(other -> other.getMetadata().getName()))
             .hasElements();
+    }
+
+    private static boolean isOtherReference(Attachment other, String selfName,
+                                            String expectedFileId, String policyName) {
+        var otherMetadata = other.getMetadata();
+        if (otherMetadata == null || Objects.equals(selfName, otherMetadata.getName())) {
+            return false;
+        }
+        var otherFileId = getAnnotation(other, ANNO_FILE_ID);
+        if (otherFileId == null || !expectedFileId.equals(otherFileId.trim())) {
+            return false;
+        }
+        var otherSpec = other.getSpec();
+        var otherPolicyName = otherSpec == null ? null : otherSpec.getPolicyName();
+        // 不同存储策略可能绑定不同 123 云盘账号，相同 fileID 数值不代表同一文件
+        return Objects.equals(policyName, otherPolicyName);
     }
 
     @Override

@@ -98,7 +98,7 @@ final class Pan123UploadPipeline {
             Target target) {
         boolean preExisting = Pan123Service.isPreExistingResult(uploaded.preExisting(),
             uploaded.fileId(), existingFiles, target.duplicate());
-        if (preExisting == uploaded.preExisting()) {
+        if (!preExisting || uploaded.preExisting()) {
             return uploaded;
         }
         return new Pan123Service.UploadedFile(uploaded.fileId(), true);
