@@ -296,7 +296,6 @@ class Pan123ServiceTest {
 
             assertNotNull(result);
             assertEquals(9001L, result.fileId());
-            assertTrue(result.completed());
 
             var request = client.requests.getFirst();
             assertEquals("POST_MULTIPART", request.kind());
@@ -381,7 +380,6 @@ class Pan123ServiceTest {
                 null, temp, "x.txt", "md5", 1, Optional.of(Set.of())).block();
             assertNotNull(result);
             assertEquals(4242L, result.fileId());
-            assertTrue(result.completed());
             assertFalse(result.preExisting());
             assertEquals(2, client.requests.size());
         } finally {
@@ -677,11 +675,13 @@ class Pan123ServiceTest {
     }
 
     @Test
-    void findExistingUploadFileIdsIsEmptyListWhenTargetFolderNotYetCreated() {
+    void findExistingUploadFileIdsFailsWhenTargetFolderNotYetReady() {
         client.handler = request -> Mono.just(ok("{\"lastFileId\":-1,\"fileList\":[]}"));
-        var ids = service.findExistingUploadFileIds(CREDENTIAL, 10L, "/missing/photo.png", true,
-            null).block();
-        assertEquals(List.of(), ids);
+        // 目录可能尚未创建或刚创建尚未出现在列表中，不能当作“确认不存在同名文件”的空快照
+        var exception = assertThrows(IllegalStateException.class,
+            () -> service.findExistingUploadFileIds(CREDENTIAL, 10L, "/missing/photo.png", true,
+                null).block());
+        assertTrue(exception.getMessage().contains("目标目录"), exception.getMessage());
     }
 
     @Test
@@ -1066,7 +1066,6 @@ class Pan123ServiceTest {
         var result = service.completeUpload(CREDENTIAL, "pre-1").block();
 
         assertNotNull(result);
-        assertTrue(result.completed());
         assertEquals(555L, result.fileId());
         assertEquals(2, client.requests.size());
         assertEquals("POST_JSON", client.requests.getFirst().kind());
@@ -1088,7 +1087,6 @@ class Pan123ServiceTest {
         var result = service.completeUpload(CREDENTIAL, "pre-1").block();
 
         assertNotNull(result);
-        assertTrue(result.completed());
         assertEquals(556L, result.fileId());
         assertEquals(2, client.requests.size());
     }
@@ -1099,6 +1097,46 @@ class Pan123ServiceTest {
         var exception = assertThrows(Pan123ApiException.class,
             () -> service.completeUpload(CREDENTIAL, "pre-1").block());
         assertTrue(exception.getMessage().contains("完成上传失败"), exception.getMessage());
+    }
+
+    @Test
+    void completeUploadFailsImmediatelyOnTokenFailureWithoutPolling() {
+        var tokenRequests = new AtomicInteger();
+        client.tokenHandler = credential -> {
+            tokenRequests.incrementAndGet();
+            return Mono.error(
+                new Pan123ApiException(401, "获取 access_token 失败: invalid client",
+                    "trace-token"));
+        };
+        var exception = assertThrows(Pan123TokenException.class,
+            () -> service.completeUpload(CREDENTIAL, "pre-1").block());
+        assertEquals(1, tokenRequests.get());
+        assertTrue(client.requests.isEmpty());
+        var apiError = (Pan123ApiException) exception.getOriginalError();
+        assertEquals(401, apiError.getCode());
+        assertEquals("trace-token", apiError.getTraceId());
+    }
+
+    @Test
+    void recoverUploadedFileKeepsPreExistingMatchAcrossRetries() {
+        var listCalls = new AtomicInteger();
+        client.handler = request -> {
+            if (listCalls.incrementAndGet() == 1) {
+                return Mono.just(ok("""
+                    {"lastFileId":-1,"fileList":[
+                      {"fileId":123,"filename":"photo.png","type":0,"size":5,"etag":"md5",
+                       "trashed":0,"parentFileId":10}
+                    ]}
+                    """));
+            }
+            return Mono.just(ok("{\"lastFileId\":-1,\"fileList\":[]}"));
+        };
+        var recovered = service.recoverUploadedFile(CREDENTIAL, 10L, "photo.png", false, null,
+            "md5", 5, Set.of(123L), Pan123Service.DUPLICATE_OVERWRITE).block();
+        assertNotNull(recovered);
+        assertEquals(123L, recovered.fileId());
+        assertTrue(recovered.preExisting());
+        assertEquals(5, listCalls.get());
     }
 
     @Test
@@ -1115,7 +1153,6 @@ class Pan123ServiceTest {
         var result = service.completeUpload(CREDENTIAL, "pre-1").block();
 
         assertNotNull(result);
-        assertTrue(result.completed());
         assertEquals(557L, result.fileId());
         assertEquals(2, client.requests.size());
     }

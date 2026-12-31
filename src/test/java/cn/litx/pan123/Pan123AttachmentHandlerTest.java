@@ -10,12 +10,14 @@ import static org.mockito.Mockito.when;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
+import run.halo.app.extension.ReactiveExtensionClient;
 
 class Pan123AttachmentHandlerTest {
 
     private final Pan123Service service = mock(Pan123Service.class);
     private final Pan123AttachmentHandler handler =
-        new Pan123AttachmentHandler(service, mock(Pan123CredentialResolver.class));
+        new Pan123AttachmentHandler(service, mock(Pan123CredentialResolver.class),
+            mock(ReactiveExtensionClient.class));
     private final Pan123Credential credential = new Pan123Credential("client-id", "secret");
 
     @Test

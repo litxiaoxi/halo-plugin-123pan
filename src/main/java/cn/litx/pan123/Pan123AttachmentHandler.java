@@ -10,10 +10,12 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -36,6 +38,7 @@ import run.halo.app.core.extension.attachment.Policy;
 import run.halo.app.core.extension.attachment.endpoint.AttachmentHandler;
 import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.Metadata;
+import run.halo.app.extension.ReactiveExtensionClient;
 
 /**
  * 123 云盘存储策略附件处理器。
@@ -53,6 +56,7 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
 
     private final Pan123Service service;
     private final Pan123CredentialResolver credentialResolver;
+    private final ReactiveExtensionClient extensionClient;
 
     /**
      * 同一「根目录 + 逻辑路径」的上传互斥锁。
@@ -60,9 +64,11 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
     private final Map<String, Object> uploadingFile = new ConcurrentHashMap<>();
 
     public Pan123AttachmentHandler(Pan123Service service,
-                                   Pan123CredentialResolver credentialResolver) {
+                                   Pan123CredentialResolver credentialResolver,
+                                   ReactiveExtensionClient extensionClient) {
         this.service = service;
         this.credentialResolver = credentialResolver;
+        this.extensionClient = extensionClient;
     }
 
     @Override
@@ -155,13 +161,11 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                             target, existingFiles)
                             .flatMap(uploaded -> {
                                 var fileId = uploaded.fileId();
-                                // 覆盖模式可能原地更新并保留上传前已存在的 fileID：不仅恢复
-                                // 路径会标记 preExisting，分片完成 / 单步上传成功 / 秒传正常
-                                // 路径返回的 fileID 也可能命中上传前快照。该文件不是本次新建，
-                                // 直链失败时不得回收
-                                var preExisting = uploaded.preExisting()
-                                    || existingFiles.map(ids -> ids.contains(fileId))
-                                        .orElse(false);
+                                // 上传流水线已统一判定归属（显式标记、命中上传前快照，或覆盖
+                                // 模式下快照不可用）：preExisting 表示 fileID 可能属于上传前
+                                // 已存在的文件（覆盖原地更新保留原 fileID 或多附件共享），
+                                // 直链失败时不得回收该文件
+                                var preExisting = uploaded.preExisting();
                                 var directLink = preExisting
                                     ? service.getDirectLinkUrl(credential, fileId,
                                         properties.getDirectLinkMode())
@@ -281,11 +285,44 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                         "附件中的 123 云盘文件 ID 不合法: " + fileId));
                 }
                 var properties = Pan123Properties.fromConfigMap(context.configMap());
-                return credentialResolver.resolve(properties.getCredentialSecret())
-                    .flatMap(credential -> service.trash(credential, List.of(parsedFileId)))
-                    .thenReturn(attachment);
+                // 覆盖模式原地更新会保留旧 fileID，新旧附件可能引用同一 123 云盘文件；
+                // 只要仍有其他附件引用该 fileID，就不能移入回收站
+                return isFileIdReferencedByOtherAttachment(attachment, parsedFileId)
+                    .onErrorResume(error -> {
+                        log.warn("检查 123 云盘文件 {} 是否被其他附件引用失败，跳过回收: {}",
+                            parsedFileId, error.getMessage());
+                        return Mono.just(true);
+                    })
+                    .flatMap(shared -> {
+                        if (shared) {
+                            log.info("Skip deleting 123pan file {} for attachment {}: "
+                                    + "referenced by another attachment", parsedFileId,
+                                attachment.getMetadata().getName());
+                            return Mono.just(attachment);
+                        }
+                        return credentialResolver.resolve(properties.getCredentialSecret())
+                            .flatMap(credential -> service.trash(credential,
+                                List.of(parsedFileId)))
+                            .thenReturn(attachment);
+                    });
             })
             .onErrorMap(Pan123ExceptionHandler::map);
+    }
+
+    private Mono<Boolean> isFileIdReferencedByOtherAttachment(Attachment attachment,
+                                                              long fileId) {
+        var metadata = attachment.getMetadata();
+        var selfName = metadata == null ? null : metadata.getName();
+        var expectedFileId = String.valueOf(fileId);
+        return extensionClient.list(Attachment.class, other -> {
+                var otherMetadata = other.getMetadata();
+                if (otherMetadata == null || Objects.equals(selfName, otherMetadata.getName())) {
+                    return false;
+                }
+                var otherFileId = getAnnotation(other, ANNO_FILE_ID);
+                return otherFileId != null && expectedFileId.equals(otherFileId.trim());
+            }, Comparator.comparing(other -> other.getMetadata().getName()))
+            .hasElements();
     }
 
     @Override

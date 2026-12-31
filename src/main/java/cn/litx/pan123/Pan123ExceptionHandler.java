@@ -13,6 +13,12 @@ public final class Pan123ExceptionHandler {
     }
 
     public static Throwable map(Throwable throwable) {
+        if (throwable instanceof Pan123TokenException e) {
+            if (e.getOriginalError() instanceof Pan123ApiException apiError) {
+                return new ServerWebInputException(describe(apiError));
+            }
+            return new ServerErrorException(e.getMessage(), e);
+        }
         if (throwable instanceof Pan123ApiException e) {
             return new ServerWebInputException(describe(e));
         }

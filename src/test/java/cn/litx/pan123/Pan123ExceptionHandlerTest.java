@@ -54,6 +54,23 @@ class Pan123ExceptionHandlerTest {
     }
 
     @Test
+    void mapsTokenFailurePreservingApiCodeAndTraceId() {
+        var tokenFailure = new Pan123TokenException("获取 access_token 失败",
+            new Pan123ApiException(401, "invalid client", "trace-token"));
+        var mapped = Pan123ExceptionHandler.map(tokenFailure);
+        assertInstanceOf(ServerWebInputException.class, mapped);
+        assertEquals("123 云盘凭据无效或 access_token 已失效，请重新校验存储策略 "
+                + "(traceId: trace-token)",
+            ((ServerWebInputException) mapped).getReason());
+
+        var networkFailure = new Pan123TokenException("无法连接 123 云盘服务",
+            new Pan123OutcomeUnknownException("timeout", null));
+        var state = Pan123ExceptionHandler.map(networkFailure);
+        assertInstanceOf(ServerErrorException.class, state);
+        assertEquals("无法连接 123 云盘服务", ((ServerErrorException) state).getReason());
+    }
+
+    @Test
     void passesThroughUnknownExceptions() {
         var unknown = new RuntimeException("unknown");
         assertSame(unknown, Pan123ExceptionHandler.map(unknown));

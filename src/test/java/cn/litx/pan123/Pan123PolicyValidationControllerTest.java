@@ -181,7 +181,7 @@ class Pan123PolicyValidationControllerTest {
         when(service.singleUploadBytes(eq(CREDENTIAL), eq(DOMAIN), eq(10L), anyString(),
             eq(false), isNull(), isNull(), any(byte[].class), anyString(), anyString(),
             anyLong(), any()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(323L, true)));
+            .thenReturn(Mono.just(new Pan123Service.UploadedFile(323L, false)));
         when(service.getDirectLinkUrl(CREDENTIAL, 323L,
             Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));

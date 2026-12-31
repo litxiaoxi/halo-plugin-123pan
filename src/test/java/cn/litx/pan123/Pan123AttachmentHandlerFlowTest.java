@@ -45,6 +45,7 @@ import run.halo.app.core.extension.attachment.Attachment;
 import run.halo.app.core.extension.attachment.Policy;
 import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.Metadata;
+import run.halo.app.extension.ReactiveExtensionClient;
 
 class Pan123AttachmentHandlerFlowTest {
 
@@ -55,8 +56,10 @@ class Pan123AttachmentHandlerFlowTest {
 
     private final Pan123Service service = mock(Pan123Service.class);
     private final Pan123CredentialResolver resolver = mock(Pan123CredentialResolver.class);
+    private final ReactiveExtensionClient extensionClient =
+        mock(ReactiveExtensionClient.class);
     private final Pan123AttachmentHandler handler =
-        new Pan123AttachmentHandler(service, resolver);
+        new Pan123AttachmentHandler(service, resolver, extensionClient);
 
     // ---------------------------------------------------------------- helpers
 
@@ -117,6 +120,8 @@ class Pan123AttachmentHandlerFlowTest {
         when(service.getDirectLinkUrlOrTrash(any(), anyLong(), any())).thenCallRealMethod();
         when(service.findExistingUploadFileIds(any(), anyLong(), anyString(), anyBoolean(), any()))
             .thenReturn(Mono.just(List.of()));
+        when(extensionClient.<Attachment>list(eq(Attachment.class), any(), any()))
+            .thenReturn(Flux.empty());
     }
 
     private void stubCreateReuseMiss() {
@@ -227,7 +232,7 @@ class Pan123AttachmentHandlerFlowTest {
         when(service.singleUpload(eq(CREDENTIAL), eq(UPLOAD_BASE), eq(10L), eq("photo.png"),
             eq(false), eq(2L), isNull(), any(), eq("photo.png"),
             eq("5d41402abc4b2a76b9719d911017c592"), eq(5L), any()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(902L, true)));
+            .thenReturn(Mono.just(new Pan123Service.UploadedFile(902L, false)));
         when(service.getDirectLinkUrl(CREDENTIAL, 902L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
 
@@ -256,7 +261,7 @@ class Pan123AttachmentHandlerFlowTest {
             .thenReturn(Mono.just(UPLOAD_BASE));
         when(service.singleUpload(eq(CREDENTIAL), anyString(), anyLong(), anyString(),
             anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong(), any()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(902L, true)));
+            .thenReturn(Mono.just(new Pan123Service.UploadedFile(902L, false)));
         when(service.getDirectLinkUrl(CREDENTIAL, 902L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
 
@@ -317,7 +322,7 @@ class Pan123AttachmentHandlerFlowTest {
         when(service.singleUpload(eq(CREDENTIAL), eq(UPLOAD_BASE), eq(10L), eq("photo.png"),
             eq(false), eq(2L), isNull(), any(), eq("photo.png"),
             eq("5d41402abc4b2a76b9719d911017c592"), eq(5L), any()))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(906L, true)));
+            .thenReturn(Mono.just(new Pan123Service.UploadedFile(906L, false)));
         when(service.getDirectLinkUrl(CREDENTIAL, 906L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
 
@@ -573,7 +578,7 @@ class Pan123AttachmentHandlerFlowTest {
             eq(false), eq(2L), isNull(), any(), eq("photo.png"),
             eq("5d41402abc4b2a76b9719d911017c592"), eq(5L),
             eq(Optional.of(Set.of(123L)))))
-            .thenReturn(Mono.just(new Pan123Service.SingleUploadResult(902L, true)));
+            .thenReturn(Mono.just(new Pan123Service.UploadedFile(902L, false)));
         when(service.getDirectLinkUrl(CREDENTIAL, 902L, Pan123Properties.DirectLinkMode.shortLink))
             .thenReturn(Mono.just(DIRECT_URL));
 
@@ -1174,13 +1179,44 @@ class Pan123AttachmentHandlerFlowTest {
 
     @Test
     void retryableSliceErrorPredicate() {
-        assertTrue(Pan123UploadPipeline.isRetryableSliceError(new IllegalStateException("x")));
+        assertTrue(Pan123UploadPipeline.isRetryableSliceError(
+            new Pan123OutcomeUnknownException("x", null)));
+        assertTrue(Pan123UploadPipeline.isRetryableSliceError(
+            new Pan123RequestNotSentException("x", null)));
         assertTrue(Pan123UploadPipeline.isRetryableSliceError(
             new Pan123ApiException(-1, "x", null)));
         assertEquals(false, Pan123UploadPipeline.isRetryableSliceError(
             new Pan123ApiException(500, "x", null)));
+        // token 获取失败被包装为 Pan123TokenException，不应触发分片重试
+        assertEquals(false, Pan123UploadPipeline.isRetryableSliceError(
+            new Pan123TokenException("token", new Pan123ApiException(401, "x", null))));
+        assertEquals(false, Pan123UploadPipeline.isRetryableSliceError(
+            new IllegalStateException("x")));
         assertEquals(false, Pan123UploadPipeline.isRetryableSliceError(
             new IllegalArgumentException("x")));
+    }
+
+    @Test
+    void overwriteSnapshotUnavailableSuccessPathDoesNotTrashOnDirectLinkFailure() {
+        stubCredential();
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.findExistingUploadFileIds(CREDENTIAL, 10L, "photo.png", false, null))
+            .thenReturn(Mono.error(new IllegalStateException("list failed")));
+        stubSmallFileUploadSuccess(123L);
+        when(service.getDirectLinkUrl(CREDENTIAL, 123L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.error(new Pan123ApiException(5113, "flow", null)));
+
+        var error = assertThrows(ServerWebInputException.class,
+            () -> handler.upload(uploadContext("photo.png", "hello".getBytes(
+                StandardCharsets.UTF_8), config)).block());
+
+        assertTrue(error.getReason().contains("流量不足"), error.getReason());
+        // 覆盖模式下快照不可用无法确认 fileID 归属，不得当作本次新建回收
+        verify(service, never()).getDirectLinkUrlOrTrash(any(), anyLong(), any());
+        verify(service, never()).trash(any(), anyList());
     }
 
     // ---------------------------------------------------------------- delete
@@ -1207,6 +1243,22 @@ class Pan123AttachmentHandlerFlowTest {
             "{\"credentialSecret\":\"sec\"}")).block();
         assertNotNull(result);
         verifyNoInteractions(service, resolver);
+    }
+
+    @Test
+    void deleteSkipsWhenSameFileIdReferencedByAnotherAttachment() {
+        stubCredential();
+        var other = attachment(Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"));
+        other.getMetadata().setName("att-2");
+        when(extensionClient.<Attachment>list(eq(Attachment.class), any(), any()))
+            .thenReturn(Flux.just(other));
+        var attachment = attachment(Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, " 123 "));
+
+        var result = handler.delete(deleteContext(attachment,
+            "{\"credentialSecret\":\"sec\"}")).block();
+
+        assertNotNull(result);
+        verify(service, never()).trash(any(), anyList());
     }
 
     @Test

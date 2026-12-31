@@ -83,12 +83,31 @@ final class Pan123UploadPipeline {
                 }
                 return uploadSingle(service, credential, content, target, md5, size,
                     existingFiles);
-            }));
+            }))
+            .map(uploaded -> resolveOwnership(uploaded, existingFiles, target));
     }
 
     /**
-     * 上传前记录目标目录中已存在的同名文件 ID（返回空 Optional 表示查询失败）。
-     * 结果未知时按文件列表恢复会排除这些 ID，避免把上传前已存在的文件误认为本次上传结果。
+     * 统一判定上传结果的归属：除恢复路径显式标记的 preExisting 外，成功路径返回的 fileId
+     * 也可能命中上传前快照（覆盖模式原地更新保留原 fileID）；覆盖模式下快照不可用
+     * （{@code existingFiles} 为空 Optional）时无法确认，同样按已有文件处理，避免直链失败
+     * 时误回收用户上传前就存在的文件。
+     */
+    private static Pan123Service.UploadedFile resolveOwnership(
+            Pan123Service.UploadedFile uploaded, Optional<Set<Long>> existingFiles,
+            Target target) {
+        boolean preExisting = Pan123Service.isPreExistingResult(uploaded.preExisting(),
+            uploaded.fileId(), existingFiles, target.duplicate());
+        if (preExisting == uploaded.preExisting()) {
+            return uploaded;
+        }
+        return new Pan123Service.UploadedFile(uploaded.fileId(), true);
+    }
+
+    /**
+     * 上传前记录目标目录中已存在的同名文件 ID（返回空 Optional 表示查询失败或目标目录
+     * 尚未就绪，快照不可用）。结果未知时按文件列表恢复会排除这些 ID，避免把上传前已存在
+     * 的文件误认为本次上传结果；快照不可用时取消恢复，覆盖模式下后续也按已有文件处理。
      */
     static Mono<Optional<Set<Long>>> snapshotExistingFiles(Pan123Service service,
                                                            Pan123Credential credential,
@@ -268,7 +287,8 @@ final class Pan123UploadPipeline {
     }
 
     static boolean isRetryableSliceError(Throwable throwable) {
-        if (throwable instanceof IllegalStateException) {
+        if (throwable instanceof Pan123RequestNotSentException
+            || throwable instanceof Pan123OutcomeUnknownException) {
             return true;
         }
         return throwable instanceof Pan123ApiException e && e.getCode() == -1;
@@ -288,10 +308,8 @@ final class Pan123UploadPipeline {
                                                              String md5, long size,
                                                              Optional<Set<Long>> existingFiles) {
             return service.singleUpload(credential, uploadBase, target.rootFolderId(),
-                    target.apiFilename(), target.containDir(), target.duplicate(),
-                    target.spaceType(), path, target.finalFileName(), md5, size, existingFiles)
-                .map(result -> new Pan123Service.UploadedFile(result.fileId(),
-                    result.preExisting()));
+                target.apiFilename(), target.containDir(), target.duplicate(),
+                target.spaceType(), path, target.finalFileName(), md5, size, existingFiles);
         }
     }
 
@@ -311,11 +329,9 @@ final class Pan123UploadPipeline {
                                                              String md5, long size,
                                                              Optional<Set<Long>> existingFiles) {
             return service.singleUploadBytes(credential, uploadBase, target.rootFolderId(),
-                    target.apiFilename(), target.containDir(), target.duplicate(),
-                    target.spaceType(), content, target.finalFileName(), md5, size,
-                    existingFiles)
-                .map(result -> new Pan123Service.UploadedFile(result.fileId(),
-                    result.preExisting()));
+                target.apiFilename(), target.containDir(), target.duplicate(),
+                target.spaceType(), content, target.finalFileName(), md5, size,
+                existingFiles);
         }
     }
 }
