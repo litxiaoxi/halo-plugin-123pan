@@ -38,4 +38,34 @@ class DirectLinkUtilsTest {
         assertEquals(LONG_URL + "#", DirectLinkUtils.longLink(LONG_URL + "#"));
         assertEquals("", DirectLinkUtils.longLink("  "));
     }
+
+    @Test
+    void shortLinkRejectsMalformedHostUserInfoAndPort() {
+        assertTrue(DirectLinkUtils.tryShortLink(
+            "https://abc.cdn.123clouddisk.com/abc/a.jpg", 1L).isEmpty());
+        assertTrue(DirectLinkUtils.tryShortLink(
+            "https://user:pass@1843810803.cdn.123clouddisk.com/1843810803/a.jpg", 1L).isEmpty());
+        assertTrue(DirectLinkUtils.tryShortLink(
+            "https://1843810803.cdn.123clouddisk.com:8443/1843810803/a.jpg", 1L).isEmpty());
+        assertTrue(DirectLinkUtils.tryShortLink(null, 1L).isEmpty());
+        assertTrue(DirectLinkUtils.tryShortLink("   ", 1L).isEmpty());
+    }
+
+    @Test
+    void shortLinkHandlesPathWithoutTrailingSlash() {
+        var shortLink = DirectLinkUtils.tryShortLink(
+            "https://1843810803.cdn.123clouddisk.com/1843810803", 42L);
+        assertTrue(shortLink.isPresent());
+        assertEquals("https://1843810803.cdn.123clouddisk.com/1843810803/42#",
+            shortLink.get());
+    }
+
+    @Test
+    void longLinkHandlesNullEmptyAndMalformedUri() {
+        org.junit.jupiter.api.Assertions.assertNull(DirectLinkUtils.longLink(null));
+        assertEquals("", DirectLinkUtils.longLink(""));
+        assertEquals("https://example.com/a b#", DirectLinkUtils.longLink("https://example.com/a b"));
+        assertEquals("https://example.com/a.jpg#",
+            DirectLinkUtils.longLink("  https://example.com/a.jpg  "));
+    }
 }

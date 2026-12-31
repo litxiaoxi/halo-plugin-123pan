@@ -342,4 +342,89 @@ class Pan123ClientTest {
             Pan123Client.pickAllowedUploadBase(List.of(
                 "https://OPEN-API.123PAN.COM:443")).orElseThrow());
     }
+
+    @Test
+    void http401NonObjectJsonKeepsDefaultMessageAndHeaderTrace() {
+        var response = Pan123Client.parseBody(401, "header-trace", "[]");
+        assertEquals(401, response.code());
+        assertTrue(response.tokenInvalid());
+        assertEquals("HTTP 401 Unauthorized", response.message());
+        assertEquals("header-trace", response.traceId());
+    }
+
+    @Test
+    void http429BodiesWithDifferentShapesStayRateLimited() {
+        var plain = Pan123Client.parseBody(429, null, "slow down");
+        assertEquals(429, plain.code());
+        assertEquals("HTTP 429: slow down", plain.message());
+
+        var array = Pan123Client.parseBody(429, null, "[1,2]");
+        assertEquals(429, array.code());
+        assertEquals("HTTP 429: [1,2]", array.message());
+
+        var broken = Pan123Client.parseBody(429, null, "{broken");
+        assertEquals(429, broken.code());
+        assertTrue(broken.message().startsWith("HTTP 429: {broken"), broken.message());
+
+        var withData = Pan123Client.parseBody(429, null,
+            "{\"message\":\"slow\",\"data\":{\"retry\":1}}");
+        assertEquals(429, withData.code());
+        assertEquals(1, withData.data().path("retry").asInt());
+
+        var nullData = Pan123Client.parseBody(429, null,
+            "{\"message\":\"slow\",\"data\":null}");
+        assertEquals(429, nullData.code());
+        assertEquals(null, nullData.data());
+    }
+
+    @Test
+    void jsonArrayOnHttpErrorIsRejectedWithStatusAndOutcomeClassification() {
+        var gateway = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(502, "t", "[]"));
+        assertTrue(gateway.getMessage().contains("HTTP 502: []"), gateway.getMessage());
+        assertEquals("t", gateway.getTraceId());
+        assertTrue(gateway.isOutcomeUnknown());
+
+        var badRequest = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(400, "t", "[]"));
+        assertTrue(badRequest.getMessage().contains("HTTP 400: []"), badRequest.getMessage());
+        assertFalse(badRequest.isOutcomeUnknown());
+    }
+
+    @Test
+    void longErrorBodyIsAbbreviated() {
+        var body = "x".repeat(250);
+        var error = assertThrows(Pan123ApiException.class,
+            () -> Pan123Client.parseBody(402, null, body));
+        assertTrue(error.getMessage().contains("x".repeat(200) + "..."), error.getMessage());
+        assertFalse(error.getMessage().contains("x".repeat(201)), error.getMessage());
+    }
+
+    @Test
+    void explicitNullCodeUsesDefaultCode() {
+        var success = Pan123Client.parseBody(200, null, "{\"code\":null,\"message\":\"ok\"}");
+        assertTrue(success.success());
+        var failure = Pan123Client.parseBody(400, null, "{\"code\":null,\"message\":\"bad\"}");
+        assertFalse(failure.success());
+        assertEquals(-1, failure.code());
+    }
+
+    @Test
+    void webClientResponseExceptionIsMappedWithGatewayClassification() {
+        var gateway = org.springframework.web.reactive.function.client.WebClientResponseException
+            .create(504, "Gateway Timeout", org.springframework.http.HttpHeaders.EMPTY,
+                new byte[0], null);
+        var mapped = Pan123Client.mapNetworkError(gateway);
+        assertTrue(mapped instanceof Pan123ApiException);
+        var api = (Pan123ApiException) mapped;
+        assertEquals(-1, api.getCode());
+        assertTrue(api.getMessage().contains("HTTP 504"), api.getMessage());
+        assertTrue(api.isOutcomeUnknown());
+
+        var badRequest = org.springframework.web.reactive.function.client.WebClientResponseException
+            .create(400, "Bad Request", org.springframework.http.HttpHeaders.EMPTY,
+                new byte[0], null);
+        var mappedBad = (Pan123ApiException) Pan123Client.mapNetworkError(badRequest);
+        assertFalse(mappedBad.isOutcomeUnknown());
+    }
 }

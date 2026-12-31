@@ -325,4 +325,37 @@ class Pan123PolicyValidationControllerTest {
         verify(service, times(1)).createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false),
             isNull(), eq(3), anyString(), anyLong());
     }
+
+    @Test
+    void validationUploadsBytesAcrossMultipleSlices() {
+        stubListOk();
+        when(service.createUpload(eq(CREDENTIAL), eq(10L), anyString(), eq(false), isNull(),
+            isNull(), anyString(), anyLong()))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(false, 0L, PREUPLOAD_ID,
+                16L, List.of(DOMAIN))));
+        var slices = new java.util.concurrent.ConcurrentHashMap<Integer, byte[]>();
+        when(service.uploadSlice(eq(CREDENTIAL), eq(DOMAIN), eq(PREUPLOAD_ID), anyInt(),
+            any(byte[].class))).thenAnswer(invocation -> {
+                slices.put(invocation.getArgument(3), invocation.getArgument(4));
+                return Mono.empty();
+            });
+        when(service.completeUpload(CREDENTIAL, PREUPLOAD_ID))
+            .thenReturn(Mono.just(new Pan123Service.CompleteUploadResult(true, 321L)));
+        when(service.getDirectLinkUrl(CREDENTIAL, 321L,
+            Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.just(DIRECT_URL));
+        when(service.trash(CREDENTIAL, List.of(321L))).thenReturn(Mono.empty());
+
+        assertNull(controller.validatePolicyConfig(properties("shortLink")).block());
+
+        assertTrue(slices.size() >= 2, "expected multiple slices, got " + slices.size());
+        var sliceNumbers = new java.util.ArrayList<>(slices.keySet());
+        java.util.Collections.sort(sliceNumbers);
+        for (int i = 0; i < sliceNumbers.size(); i++) {
+            assertEquals(i + 1, sliceNumbers.get(i));
+        }
+        verify(service, times(slices.size())).uploadSlice(eq(CREDENTIAL), eq(DOMAIN),
+            eq(PREUPLOAD_ID), anyInt(), any(byte[].class));
+        verify(service).completeUpload(CREDENTIAL, PREUPLOAD_ID);
+    }
 }

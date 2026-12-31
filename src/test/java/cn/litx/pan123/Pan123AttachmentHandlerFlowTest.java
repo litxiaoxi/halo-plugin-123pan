@@ -1550,4 +1550,207 @@ class Pan123AttachmentHandlerFlowTest {
         assertTrue(name.get().matches("[0-9a-f-]{36}"), name.get());
         assertEquals("application/octet-stream", attachment.getSpec().getMediaType());
     }
+
+    // ---------------------------------------------------------------- extra edge cases
+
+    @Test
+    void uploadExceptionDuplicateModePassesNullDuplicate() {
+        stubCredential();
+        stubSmallFileUploadSuccess(950L);
+        when(service.getDirectLinkUrl(CREDENTIAL, 950L,
+            Pan123Properties.DirectLinkMode.shortLink)).thenReturn(Mono.just(DIRECT_URL));
+        when(service.findFolderIdByPath(CREDENTIAL, 10L, List.of(), null))
+            .thenReturn(Mono.just(10L));
+        when(service.findFileInFolder(CREDENTIAL, 10L, "photo.png", null))
+            .thenReturn(Mono.empty());
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"exception"}
+            """;
+
+        var attachment = handler.upload(uploadContext("photo.png",
+            "hello".getBytes(StandardCharsets.UTF_8), config)).block();
+
+        assertNotNull(attachment);
+        verify(service).createUpload(CREDENTIAL, 10L, "photo.png", false, null, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L);
+    }
+
+    @Test
+    void uploadEmptyFilenameFallsBackToFile() {
+        stubCredential();
+        stubSmallFileUploadSuccess(951L);
+        when(service.getDirectLinkUrl(CREDENTIAL, 951L,
+            Pan123Properties.DirectLinkMode.shortLink)).thenReturn(Mono.just(DIRECT_URL));
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+
+        var attachment = handler.upload(uploadContext("",
+            "hello".getBytes(StandardCharsets.UTF_8), config)).block();
+
+        assertNotNull(attachment);
+        assertEquals("file", attachment.getSpec().getDisplayName());
+        verify(service).createUpload(CREDENTIAL, 10L, "file", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L);
+    }
+
+    @Test
+    void createUploadBusinessCodeOneDoesNotFallBackToSingleUpload() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.error(new Pan123ApiException(1, "invalid client", null)));
+
+        var error = assertThrows(ServerWebInputException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+
+        assertTrue(error.getReason().contains("请检查凭据"), error.getReason());
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong(), any());
+    }
+
+    @Test
+    void createUploadTokenFailureDoesNotFallBackToSingleUpload() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.error(new Pan123TokenException("123 云盘凭据无效",
+                new Pan123ApiException(401, "invalid token", "trace-token"))));
+
+        var error = assertThrows(ServerWebInputException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+
+        assertTrue(error.getReason().contains("凭据无效"), error.getReason());
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong(), any());
+        verify(service, never()).recoverUploadedFile(any(), anyLong(), anyString(),
+            anyBoolean(), any(), anyString(), anyLong(), anySet(), any());
+    }
+
+    @Test
+    void createUploadInvalidTokenCode40140116DoesNotFallBackToSingleUpload() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.error(new Pan123ApiException(40140116, "token invalid", null)));
+
+        var error = assertThrows(ServerWebInputException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+
+        assertTrue(error.getReason().contains("凭据无效"), error.getReason());
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong(), any());
+    }
+
+    @Test
+    void createUploadUnknownOutcomeRecoveryErrorKeepsOriginalError() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.error(new Pan123OutcomeUnknownException("timeout", null)));
+        when(service.recoverUploadedFile(CREDENTIAL, 10L, "photo.png", false, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L, Set.of(), 2L))
+            .thenReturn(Mono.error(new Pan123ApiException(-1, "list broken", null)));
+
+        var error = assertThrows(ServerErrorException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+
+        assertTrue(error.getReason().contains("timeout"), error.getReason());
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong(), any());
+        verify(service, never()).trash(any(), anyList());
+    }
+
+    @Test
+    void createUploadReuseWithoutFileIdWithoutSnapshotFails() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.findExistingUploadFileIds(CREDENTIAL, 10L, "photo.png", false, null))
+            .thenReturn(Mono.error(new IllegalStateException("list failed")));
+        when(service.createUpload(CREDENTIAL, 10L, "photo.png", false, 2L, null,
+            "5d41402abc4b2a76b9719d911017c592", 5L))
+            .thenReturn(Mono.just(new Pan123Service.CreateUploadResult(true, 0L, "", 0L,
+                List.of())));
+
+        var error = assertThrows(ServerErrorException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+
+        assertTrue(error.getReason().contains("缺少 fileID"), error.getReason());
+        verify(service, never()).recoverUploadedFile(any(), anyLong(), anyString(),
+            anyBoolean(), any(), anyString(), anyLong(), anySet(), any());
+        verify(service, never()).getUploadDomain(any());
+        verify(service, never()).singleUpload(any(), anyString(), anyLong(), anyString(),
+            anyBoolean(), any(), any(), any(), anyString(), anyString(), anyLong(), any());
+    }
+
+    @Test
+    void permalinkHandlesNullAttachmentAndMissingMetadata() {
+        assertNull(handler.getPermalink(null, policy("pan123"), configMap("{}")).block());
+        assertNull(handler.getPermalink(new Attachment(), policy("pan123"),
+            configMap("{}")).block());
+        var noAnnotations = new Attachment();
+        var metadata = new Metadata();
+        noAnnotations.setMetadata(metadata);
+        assertNull(handler.getPermalink(noAnnotations, policy("pan123"),
+            configMap("{}")).block());
+        verifyNoInteractions(service, resolver);
+    }
+
+    @Test
+    void deleteScanIgnoresMalformedAndUnrelatedAttachments() {
+        stubCredential();
+        when(service.trash(CREDENTIAL, List.of(123L))).thenReturn(Mono.empty());
+        var nullMetadata = new Attachment();
+        var sameName = attachment("att-1",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "999"), null, "policy-1");
+        var noFileId = attachment("att-3", Map.of(), null, "policy-1");
+        var otherFileId = attachment("att-4",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "999"), null, "policy-1");
+        var noSpec = attachment("att-5",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"), null, null);
+        when(extensionClient.<Attachment>list(eq(Attachment.class), any(), any()))
+            .thenAnswer(invocation -> {
+                java.util.function.Predicate<Attachment> predicate = invocation.getArgument(1);
+                return Flux.fromIterable(List.of(nullMetadata, sameName, noFileId, otherFileId,
+                    noSpec)).filter(predicate);
+            });
+        var attachment = attachment("att-1",
+            Map.of(Pan123AttachmentHandler.ANNO_FILE_ID, "123"), null, "policy-1");
+
+        var result = handler.delete(deleteContext(attachment,
+            "{\"credentialSecret\":\"sec\"}", "policy-1")).block();
+
+        assertNotNull(result);
+        verify(service).trash(CREDENTIAL, List.of(123L));
+    }
 }

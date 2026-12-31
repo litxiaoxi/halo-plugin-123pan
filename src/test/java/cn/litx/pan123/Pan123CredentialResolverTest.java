@@ -85,4 +85,28 @@ class Pan123CredentialResolverTest {
         assertEquals("Pan123Credential[clientId=***, clientSecret=***]",
             credential.toString());
     }
+
+    @Test
+    void rejectsSecretWithNullStringDataAndEmptyBinaryEntry() {
+        var secret = new Secret();
+        secret.setStringData(null);
+        secret.setData(Map.of("clientId", new byte[0]));
+        when(extensionClient.fetch(Secret.class, "empty")).thenReturn(Mono.just(secret));
+
+        var error = assertThrows(IllegalArgumentException.class,
+            () -> resolver.resolve("empty").block());
+        assertEquals("凭据 Secret empty 缺少 clientId 或 clientSecret", error.getMessage());
+    }
+
+    @Test
+    void rejectsSecretWithOnlyClientIdInBinaryData() {
+        var secret = new Secret();
+        secret.setData(Map.of("clientId", "id-only".getBytes(StandardCharsets.UTF_8)));
+        when(extensionClient.fetch(Secret.class, "partial-bin")).thenReturn(Mono.just(secret));
+
+        var error = assertThrows(IllegalArgumentException.class,
+            () -> resolver.resolve("partial-bin").block());
+        assertEquals("凭据 Secret partial-bin 缺少 clientId 或 clientSecret",
+            error.getMessage());
+    }
 }

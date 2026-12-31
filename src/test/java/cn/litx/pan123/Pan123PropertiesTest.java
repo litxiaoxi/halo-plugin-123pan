@@ -164,4 +164,41 @@ class Pan123PropertiesTest {
         properties.setSpaceType(Pan123Properties.SpaceType.commercial);
         assertEquals(3, properties.spaceTypeValue());
     }
+
+    @Test
+    void jsonNullConfigFallsBackToDefaults() {
+        var properties = Pan123Properties.fromConfigMap(configMap("null"));
+        assertEquals(0L, properties.resolvedRootFolderId());
+        assertEquals("", properties.getLocation());
+        assertEquals(Pan123Properties.RandomFilenameMode.uuid, properties.getRandomFilenameMode());
+        assertEquals(50L * 1024 * 1024, properties.singleUploadThresholdBytes());
+    }
+
+    @Test
+    void gettersSettersAndNullSafeComputedValues() {
+        var properties = new Pan123Properties();
+        properties.setRootFolderId(123L);
+        assertEquals(123L, properties.getRootFolderId());
+        properties.setSingleUploadThresholdMb(5L);
+        assertEquals(5L, properties.getSingleUploadThresholdMb());
+
+        properties.setRootFolderId(null);
+        properties.setSingleUploadThresholdMb(null);
+        properties.setMaxFileSizeMb(null);
+        assertEquals(0L, properties.resolvedRootFolderId());
+        assertEquals(50L * 1024 * 1024, properties.singleUploadThresholdBytes());
+        assertEquals(10240L * 1024 * 1024, properties.maxFileSizeBytes());
+
+        properties.setRootFolderId(-7L);
+        assertEquals(0L, properties.resolvedRootFolderId());
+    }
+
+    @Test
+    void onlySlashesLocationBecomesEmpty() {
+        var properties = Pan123Properties.fromConfigMap(configMap("{\"location\":\"///\"}"));
+        assertEquals("", properties.getLocation());
+        assertTrue(properties.rawLocationSegments().isEmpty());
+        assertEquals(8, Pan123Properties.fromConfigMap(
+            configMap("{\"randomStringLength\":null}")).getRandomStringLength());
+    }
 }

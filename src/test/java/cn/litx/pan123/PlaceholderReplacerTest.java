@@ -86,4 +86,9 @@ class PlaceholderReplacerTest {
         assertEquals(PlaceholderReplacer.replace("${year}", null, TIME),
             PlaceholderReplacer.replace("${year}", null, TIME));
     }
+
+    @Test
+    void nullOriginFilenameIsReplacedWithEmptyString() {
+        assertEquals("ab", PlaceholderReplacer.replace("a${origin-filename}b", null, TIME));
+    }
 }

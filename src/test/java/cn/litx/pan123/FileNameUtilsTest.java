@@ -210,4 +210,15 @@ class FileNameUtilsTest {
         assertEquals("/halo/abc.png", FileNameUtils.toApiFilename("/halo/abc.png", true));
         assertEquals("halo/abc.png", FileNameUtils.toApiFilename("halo/abc.png", false));
     }
+
+    @Test
+    void nullAndBoundaryInputsAreHandled() {
+        assertEquals("", FileNameUtils.extractExtension(null));
+        assertEquals("", FileNameUtils.baseName(null));
+        assertEquals("", FileNameUtils.extractExtension("trailing."));
+        assertEquals(".bashrc", FileNameUtils.baseName(".bashrc"));
+        var defaultLength = FileNameUtils.generateFileName("a.png",
+            RandomFilenameMode.string, null, null);
+        assertTrue(defaultLength.matches("[a-z]{8}\\.png"), defaultLength);
+    }
 }

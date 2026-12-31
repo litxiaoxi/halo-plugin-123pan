@@ -167,4 +167,35 @@ class Pan123TokenManagerTest {
         assertEquals("token-2", manager.refreshToken(credential, "token-1").block());
         assertEquals(2, calls.get());
     }
+
+    @Test
+    void refreshWithSameFailedTokenForcesFetch() {
+        var client = mock(Pan123Client.class);
+        var calls = new AtomicInteger();
+        when(client.fetchAccessToken(any())).thenAnswer(invocation -> Mono.just(
+            new Pan123Client.AccessToken("token-" + calls.incrementAndGet(),
+                Instant.now().plusSeconds(3600))));
+        var manager = new Pan123TokenManager(client);
+        var credential = new Pan123Credential("client-id", "secret");
+
+        assertEquals("token-1", manager.getToken(credential).block());
+        assertEquals("token-2", manager.refreshToken(credential, "token-1").block());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void tokenWithoutExpiryIsNotReused() {
+        var client = mock(Pan123Client.class);
+        var calls = new AtomicInteger();
+        when(client.fetchAccessToken(any())).thenAnswer(invocation -> {
+            calls.incrementAndGet();
+            return Mono.just(new Pan123Client.AccessToken("token", null));
+        });
+        var manager = new Pan123TokenManager(client);
+        var credential = new Pan123Credential("client-id", "secret");
+
+        assertEquals("token", manager.getToken(credential).block());
+        assertEquals("token", manager.getToken(credential).block());
+        assertEquals(2, calls.get());
+    }
 }
