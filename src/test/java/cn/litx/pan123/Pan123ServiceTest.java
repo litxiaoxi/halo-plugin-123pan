@@ -200,6 +200,32 @@ class Pan123ServiceTest {
         assertFalse(Pan123Client.isUnknownOutcome(exception));
     }
 
+    @Test
+    void tokenFetchGatewayErrorIsMappedToPlainIllegalStateException() {
+        // token 接口返回 502 非 JSON 响应时 parseBody 抛出 outcomeUnknown=true 的 ApiException
+        client.tokenHandler = credential -> Mono.error(
+            new Pan123ApiException(-1, "123 云盘接口返回 HTTP 502: <html>bad gateway</html>",
+                "trace-502", true));
+        var exception = assertThrows(IllegalStateException.class,
+            () -> service.listFiles(CREDENTIAL, 0, 10, null, null).block());
+        assertFalse(((Throwable) exception) instanceof Pan123ApiException);
+        assertFalse(exception instanceof Pan123RequestNotSentException);
+        assertFalse(exception instanceof Pan123OutcomeUnknownException);
+        assertFalse(Pan123Client.isUnknownOutcome(exception));
+        assertTrue(client.requests.isEmpty());
+    }
+
+    @Test
+    void tokenFetchBusinessErrorIsMappedToPlainIllegalStateException() {
+        client.tokenHandler = credential -> Mono.error(
+            new Pan123ApiException(401, "获取 access_token 失败: invalid client", "trace-1"));
+        var exception = assertThrows(IllegalStateException.class,
+            () -> service.listFiles(CREDENTIAL, 0, 10, null, null).block());
+        assertFalse(((Throwable) exception) instanceof Pan123ApiException);
+        assertFalse(Pan123Client.isUnknownOutcome(exception));
+        assertTrue(client.requests.isEmpty());
+    }
+
     // ---------------------------------------------------------------- upload domain
 
     @Test
@@ -506,7 +532,55 @@ class Pan123ServiceTest {
             assertNotNull(result);
             assertEquals(123L, result.fileId());
             assertTrue(result.preExisting());
-            assertEquals(2, client.requests.size());
+            // 先跑满重试周期等待可能的新文件，再回退到命中排除集合的已有文件
+            assertEquals(1 + 5, client.requests.size());
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    @Test
+    void singleUploadIncompleteDoesNotTrashPreExistingFileFromSnapshot() throws Exception {
+        var temp = Files.createTempFile("pan123-service-test-", ".txt");
+        try {
+            Files.writeString(temp, "x");
+            client.handler = request -> {
+                if (request.path().contains("single/create")) {
+                    return Mono.just(ok("{\"fileID\":123,\"completed\":false}"));
+                }
+                if (request.path().equals("/api/v2/file/list")) {
+                    return Mono.error(new Pan123OutcomeUnknownException("list failed", null));
+                }
+                return Mono.just(ok("{}"));
+            };
+            var exception = assertThrows(Pan123ApiException.class,
+                () -> service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, 2L,
+                    null, temp, "x.txt", "md5", 1, Optional.of(Set.of(123L))).block());
+            assertTrue(exception.getMessage().contains("未完成"), exception.getMessage());
+            assertTrue(client.requests.stream()
+                .noneMatch(request -> "/api/v1/file/trash".equals(request.path())));
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    @Test
+    void singleUploadIncompleteOverwriteWithoutSnapshotDoesNotTrash() throws Exception {
+        var temp = Files.createTempFile("pan123-service-test-", ".txt");
+        try {
+            Files.writeString(temp, "x");
+            client.handler = request -> {
+                if (request.path().contains("single/create")) {
+                    return Mono.just(ok("{\"fileID\":123,\"completed\":false}"));
+                }
+                return Mono.error(new AssertionError("unexpected " + request.path()));
+            };
+            var exception = assertThrows(Pan123ApiException.class,
+                () -> service.singleUpload(CREDENTIAL, UPLOAD_BASE, 10L, "x.txt", false, 2L,
+                    null, temp, "x.txt", "md5", 1, Optional.empty()).block());
+            assertTrue(exception.getMessage().contains("未完成"), exception.getMessage());
+            assertTrue(client.requests.stream()
+                .noneMatch(request -> "/api/v1/file/trash".equals(request.path())));
         } finally {
             Files.deleteIfExists(temp);
         }
@@ -603,15 +677,15 @@ class Pan123ServiceTest {
     }
 
     @Test
-    void findExistingUploadFileIdsIsEmptyWhenTargetFolderNotResolved() {
+    void findExistingUploadFileIdsIsEmptyListWhenTargetFolderNotYetCreated() {
         client.handler = request -> Mono.just(ok("{\"lastFileId\":-1,\"fileList\":[]}"));
         var ids = service.findExistingUploadFileIds(CREDENTIAL, 10L, "/missing/photo.png", true,
             null).block();
-        assertEquals(null, ids);
+        assertEquals(List.of(), ids);
     }
 
     @Test
-    void recoverUploadedFileOverwriteMatchesPreExistingFileInSingleListing() {
+    void recoverUploadedFileOverwriteFallsBackToPreExistingOnlyAfterRetries() {
         client.handler = request -> Mono.just(ok("""
             {"lastFileId":-1,"fileList":[
               {"fileId":123,"filename":"photo.png","type":0,"size":5,"etag":"md5",
@@ -623,6 +697,30 @@ class Pan123ServiceTest {
         assertNotNull(recovered);
         assertEquals(123L, recovered.fileId());
         assertTrue(recovered.preExisting());
+        assertEquals(5, client.requests.size());
+    }
+
+    @Test
+    void recoveryStopsListingAfterFirstOwnedMatch() {
+        client.handler = request -> {
+            var lastFileId = request.query().get("lastFileId");
+            if (lastFileId == null) {
+                return Mono.just(ok("""
+                    {"lastFileId":2,"fileList":[
+                      {"fileId":456,"filename":"photo.png","type":0,"size":5,"etag":"md5",
+                       "trashed":0,"parentFileId":10},
+                      {"fileId":2,"filename":"other.png","type":0,"size":1,"etag":"x",
+                       "trashed":0,"parentFileId":10}
+                    ]}
+                    """));
+            }
+            return Mono.error(new AssertionError("后续分页不应被列举"));
+        };
+        var recovered = service.recoverUploadedFile(CREDENTIAL, 10L, "photo.png", false, null,
+            "md5", 5, Set.of(123L), Pan123Service.DUPLICATE_OVERWRITE).block();
+        assertNotNull(recovered);
+        assertEquals(456L, recovered.fileId());
+        assertFalse(recovered.preExisting());
         assertEquals(1, client.requests.size());
     }
 

@@ -152,19 +152,25 @@ public class Pan123AttachmentHandler implements AttachmentHandler {
                             : Mono.just(Optional.of(Set.of()));
                     return existingFilesMono
                         .flatMap(existingFiles -> uploadFile(credential, properties, fileInfo,
-                            target, existingFiles))
-                        .flatMap(uploaded -> {
-                            var fileId = uploaded.fileId();
-                            // 覆盖模式恢复可能命中上传前已存在的同名文件（原地更新兜底），
-                            // 该文件不是本次新建，直链失败时不得回收
-                            var directLink = uploaded.preExisting()
-                                ? service.getDirectLinkUrl(credential, fileId,
-                                    properties.getDirectLinkMode())
-                                : service.getDirectLinkUrlOrTrash(credential, fileId,
-                                    properties.getDirectLinkMode());
-                            return directLink.map(directUrl -> buildAttachment(finalFileName,
-                                logicalPath, fileInfo.size(), fileId, directUrl));
-                        });
+                            target, existingFiles)
+                            .flatMap(uploaded -> {
+                                var fileId = uploaded.fileId();
+                                // 覆盖模式可能原地更新并保留上传前已存在的 fileID：不仅恢复
+                                // 路径会标记 preExisting，分片完成 / 单步上传成功 / 秒传正常
+                                // 路径返回的 fileID 也可能命中上传前快照。该文件不是本次新建，
+                                // 直链失败时不得回收
+                                var preExisting = uploaded.preExisting()
+                                    || existingFiles.map(ids -> ids.contains(fileId))
+                                        .orElse(false);
+                                var directLink = preExisting
+                                    ? service.getDirectLinkUrl(credential, fileId,
+                                        properties.getDirectLinkMode())
+                                    : service.getDirectLinkUrlOrTrash(credential, fileId,
+                                        properties.getDirectLinkMode());
+                                return directLink.map(directUrl ->
+                                    buildAttachment(finalFileName, logicalPath, fileInfo.size(),
+                                        fileId, directUrl));
+                            }));
                 }))
             .doFinally(signal -> uploadingFile.remove(lockKey, Boolean.TRUE));
     }

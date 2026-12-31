@@ -532,6 +532,29 @@ class Pan123AttachmentHandlerFlowTest {
     }
 
     @Test
+    void overwriteSuccessPathReturningPreExistingFileIdDoesNotTrashOnDirectLinkFailure() {
+        stubCredential();
+        var content = "hello".getBytes(StandardCharsets.UTF_8);
+        var config = """
+            {"credentialSecret":"sec","rootFolderId":10,"randomFilenameMode":"none",
+             "duplicateFilenameHandling":"overwrite"}
+            """;
+        when(service.findExistingUploadFileIds(CREDENTIAL, 10L, "photo.png", false, null))
+            .thenReturn(Mono.just(List.of(555L)));
+        stubSmallFileUploadSuccess(555L);
+        when(service.getDirectLinkUrl(CREDENTIAL, 555L, Pan123Properties.DirectLinkMode.shortLink))
+            .thenReturn(Mono.error(new Pan123ApiException(5100, "no direct link", null)));
+
+        var error = assertThrows(ServerWebInputException.class,
+            () -> handler.upload(uploadContext("photo.png", content, config)).block());
+
+        assertTrue(error.getReason().contains("no direct link"), error.getReason());
+        // 覆盖模式原地更新保留上传前已存在的 fileID，正常成功路径同样不得回收该文件
+        verify(service, never()).getDirectLinkUrlOrTrash(any(), anyLong(), any());
+        verify(service, never()).trash(any(), anyList());
+    }
+
+    @Test
     void singleUploadFallbackReceivesSnapshotExclusion() {
         stubCredential();
         var content = "hello".getBytes(StandardCharsets.UTF_8);
